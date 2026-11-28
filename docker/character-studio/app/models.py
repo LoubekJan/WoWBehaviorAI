@@ -162,7 +162,7 @@ class GenerationInput(DraftInput):
         return plain(value, 4096)
 
 
-def validate_appearance(appearance: Appearance, catalog: dict) -> None:
+def validate_appearance(appearance: Appearance, catalog: dict, *, equipment_keys=None) -> None:
     race = next((r for r in catalog.get("races", []) if r.get("id") == appearance.race), None)
     variant = next((v for v in (race or {}).get("variants", []) if v.get("gender") == appearance.gender), None)
     if not variant:
@@ -180,7 +180,8 @@ def validate_appearance(appearance: Appearance, catalog: dict) -> None:
     facial_options = variant.get("facial_options", [])
     if facial_options and not any(v.get("style") == appearance.facial_hair and appearance.hair_color in v.get("colors", []) for v in facial_options):
         raise ValueError("Vybraná barva není dostupná pro tento typ vousů či ozdob.")
-    available = {(e.get("slot"), e.get("item_id"), e.get("display_id")) for e in catalog.get("equipment", [])}
+    available = equipment_keys if equipment_keys is not None else {
+        (e.get("slot"), e.get("item_id"), e.get("display_id")) for e in catalog.get("equipment", [])}
     for item in appearance.equipment:
         if (item.slot, item.item_id, item.display_id) not in available:
             raise ValueError("Vybavení neodpovídá ověřenému katalogu klienta.")

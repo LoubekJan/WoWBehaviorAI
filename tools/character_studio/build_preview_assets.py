@@ -7,15 +7,19 @@ The renderer uses original bind-pose geometry; animation is intentionally absent
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import hashlib
 import io
 import json
 import math
 from pathlib import Path
 import struct
+import zlib
 
 RACES = {1: "Human", 2: "Orc", 3: "Dwarf", 4: "NightElf", 5: "Scourge",
          6: "Tauren", 7: "Gnome", 8: "Troll", 10: "BloodElf", 11: "Draenei"}
+MAX_METADATA_BYTES = 32 * 1024 * 1024
+TEXTURE_ERRORS = (ValueError, OSError, RuntimeError, struct.error, zlib.error)
 
 
 def dbc(path):
@@ -37,6 +41,12 @@ def dbc(path):
 
 
 class Client:
+    # Full equipment spans thousands of BLPs. Retaining every decompressed
+    # archive member would grow with the complete catalog instead of the work
+    # currently being converted. Converted PNG names have their own small map.
+    MAX_CACHE_BYTES = 32 * 1024 * 1024
+    MAX_MISSING_NAMES = 100000
+
     def __init__(self, directory):
         from mpyq import MPQArchive
         self.archives = []
@@ -61,22 +71,51 @@ class Client:
             archive.get_hash_table_entry = lambda name, a=archive, t=table: t.get(
                 (a._hash(name, "HASH_A"), a._hash(name, "HASH_B")))
             self.archives.append(archive)
-        self.cache = {}
+        self.cache = OrderedDict()
+        self.cache_bytes = 0
+        self.missing = set()
 
     def read(self, name):
         name = name.replace("/", "\\")
-        if name in self.cache:
-            return self.cache[name]
         if not name or ".." in name or name.startswith("\\") or ":" in name:
             raise ValueError("Unsafe archive member")
+        key = name.lower()
+        if key in self.cache:
+            self.cache.move_to_end(key)
+            return self.cache[key]
+        if key in self.missing:
+            raise FileNotFoundError(name)
         for archive in self.archives:
             value = archive.read_file(name)
             if value:
                 if len(value) > 32 * 1024 * 1024:
                     raise ValueError("Oversized archive member")
-                self.cache[name] = value
+                if len(value) <= self.MAX_CACHE_BYTES:
+                    while self.cache and self.cache_bytes + len(value) > self.MAX_CACHE_BYTES:
+                        _, expired = self.cache.popitem(last=False)
+                        self.cache_bytes -= len(expired)
+                    self.cache[key] = value
+                    self.cache_bytes += len(value)
                 return value
+        if len(self.missing) < self.MAX_MISSING_NAMES:
+            self.missing.add(key)
         raise FileNotFoundError(name)
+
+
+def asset_revision(output, manifest):
+    """Include metadata as well as bytes, excluding the self-referential hash.
+
+    A newly available dress may reuse existing textures while selecting new
+    geosets; its preview must still invalidate the previous cached manifest.
+    """
+    metadata = {key: value for key, value in manifest.items() if key != "asset_revision"}
+    revision = hashlib.sha256(json.dumps(metadata, ensure_ascii=False, sort_keys=True,
+                                         separators=(",", ":")).encode("utf-8"))
+    for asset in sorted(p for p in output.rglob("*") if p.is_file()
+                        and p.name not in ("manifest.json", "manifest.json.tmp")):
+        revision.update(asset.relative_to(output).as_posix().encode("utf-8"))
+        revision.update(hashlib.sha256(asset.read_bytes()).digest())
+    return revision.hexdigest()
 
 
 def checked_array(raw, offset, count, stride):
@@ -211,17 +250,24 @@ def build(client_directory, output, races, catalog_path=None, equipment_only=Fal
             if image.width > 4096 or image.height > 4096:
                 raise ValueError("Oversized texture")
             image.convert("RGBA").save(output / relative, format="PNG", optimize=False)
-        except (FileNotFoundError, ValueError, OSError) as error:
+        except TEXTURE_ERRORS:
             missing.add(name)
             converted[key] = None
             return None
         converted[key] = relative
         return relative
 
-    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8")) if equipment_only else {
+    manifest_path = output / "manifest.json"
+    if equipment_only and manifest_path.stat().st_size > MAX_METADATA_BYTES:
+        raise ValueError("Oversized existing preview manifest")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if equipment_only else {
                 "schema_version": 1, "format": "wow335-native-static", "client_build": 12340,
                 "pose": "bind", "animations": False, "equipment_supported": False,
                 "source": "owned-local-client", "variants": {}}
+    if (not isinstance(manifest, dict) or manifest.get("schema_version") != 1 or manifest.get("format") != "wow335-native-static"
+            or manifest.get("client_build") != 12340 or not isinstance(manifest.get("variants"), dict)
+            or equipment_only and not manifest["variants"]):
+        raise ValueError("Unsupported existing preview manifest")
     for race in ([] if equipment_only else races):
         race_name = RACES[race]
         for gender, sex in ((0, "Male"), (1, "Female")):
@@ -260,7 +306,16 @@ def build(client_directory, output, races, catalog_path=None, equipment_only=Fal
             if row:
                 missing.update(section_string(row[4 + index]) for index in entry["missing_layers"])
     if catalog_path is not None:
-        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        if catalog_path.stat().st_size > MAX_METADATA_BYTES:
+            raise ValueError("Oversized equipment catalog")
+        catalog_bytes = catalog_path.read_bytes()
+        catalog = json.loads(catalog_bytes)
+        if (not isinstance(catalog, dict) or catalog.get("schema_version") != 1
+                or catalog.get("client_build") != 12340 or not isinstance(catalog.get("equipment"), list)
+                or len(catalog["equipment"]) > 100000
+                or any(not isinstance(item, dict) or type(item.get("display_id")) is not int
+                       or not 0 < item["display_id"] <= 0xFFFFFFFF for item in catalog["equipment"])):
+            raise ValueError("Unsupported equipment catalog")
         requested = {item["display_id"] for item in catalog["equipment"]}
         item_rows, item_string = dbc(dbc_directory / "ItemDisplayInfo.dbc")
         components = ("ArmUpperTexture", "ArmLowerTexture", "HandTexture", "TorsoUpperTexture",
@@ -270,35 +325,55 @@ def build(client_directory, output, races, catalog_path=None, equipment_only=Fal
             if row[0] not in requested:
                 continue
             genders = {}
+            missing_layers = {}
             for gender, suffix in ((0, "M"), (1, "F")):
                 layers = []
+                missing_components = []
                 for component, offset in zip(components, row[15:23]):
                     name = item_string(offset)
                     found = None
                     if name:
                         for variant in ("_" + suffix, "_U", ""):
                             candidate = f"Item\\TextureComponents\\{component}\\{name}{variant}.blp"
+                            if candidate.lower() in converted and converted[candidate.lower()] is None:
+                                continue
                             try:
                                 client.read(candidate)
                             except FileNotFoundError:
                                 continue
+                            except TEXTURE_ERRORS:
+                                missing.add(candidate)
+                                converted[candidate.lower()] = None
+                                continue
                             found = convert(candidate)
                             if found:
                                 break
+                    if name and not found:
+                        missing_components.append(len(layers))
                     layers.append(found)
                 genders[str(gender)] = layers
-            item_meta[str(row[0])] = {"layers": genders, "geoset_groups": list(row[7:10])}
+                missing_layers[str(gender)] = missing_components
+            item_meta[str(row[0])] = {"layers": genders, "geoset_groups": list(row[7:10]),
+                                      "missing_layers": missing_layers}
+            if len(item_meta) % 1000 == 0:
+                print(json.dumps({"equipment_displays": len(item_meta), "requested_displays": len(requested),
+                                  "converted_textures": len(converted)}), flush=True)
         manifest["equipment"] = item_meta
+        manifest["equipment_catalog_sha256"] = hashlib.sha256(catalog_bytes).hexdigest()
+        manifest["equipment_requested_displays"] = len(requested)
+        manifest["equipment_missing_display_ids"] = sorted(requested - {int(key) for key in item_meta})
+        manifest["missing_equipment_layer_count"] = sum(len(layers) for item in item_meta.values()
+                                                        for layers in item["missing_layers"].values())
         manifest["equipment_surface_slots"] = ["shirt", "chest", "waist", "legs", "feet", "wrist", "hands", "tabard"]
         manifest["equipment_supported"] = "body-textures-only"
     manifest["texture_count"] = len(list((output / "textures").glob("*.png")))
     manifest["missing_texture_count"] = len(missing)
-    revision = hashlib.sha256()
-    for asset in sorted(p for p in output.rglob("*") if p.is_file() and p.name != "manifest.json"):
-        revision.update(asset.relative_to(output).as_posix().encode("utf-8"))
-        revision.update(hashlib.sha256(asset.read_bytes()).digest())
-    manifest["asset_revision"] = revision.hexdigest()
-    (output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    manifest["asset_revision"] = asset_revision(output, manifest)
+    # Existing readers keep the complete previous manifest until conversion is
+    # finished; an interrupted equipment pass never publishes partial metadata.
+    temporary_manifest = output / "manifest.json.tmp"
+    temporary_manifest.write_text(json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    temporary_manifest.replace(manifest_path)
     return manifest
 
 

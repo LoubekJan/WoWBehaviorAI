@@ -398,6 +398,106 @@ class CharacterStudioTests(unittest.TestCase):
         self.assertNotIn("api_key", response.text.lower())
         self.assertNotIn("ai.invalid", response.text)
 
+    def test_complete_catalog_over_four_mib_keeps_all_rows_and_roundtrips_full_high_id_outfit(self):
+        catalog = fixture_catalog()
+        catalog["equipment"] = [
+            {"slot": SLOTS[index % len(SLOTS)], "item_id": 50000 + index,
+             "display_id": 70000 + index,
+             "label": f"Výbava {index} " + "úplný katalog " * 12}
+            for index in range(22000)]
+        serialized = json.dumps(catalog, ensure_ascii=False).encode("utf-8")
+        self.assertGreater(len(serialized), 4 * 1024 * 1024)
+        self.catalog_path.write_bytes(serialized)
+        response = self.client.get("/api/catalog")
+        self.assertEqual(response.status_code, 200, response.text[:300])
+        self.assertEqual(response.json()["equipment"], catalog["equipment"])
+
+        selected = {row["slot"]: row for row in catalog["equipment"]}
+        data = draft()
+        data["appearance"]["equipment"] = [
+            {field: selected[slot][field] for field in ("slot", "item_id", "display_id")}
+            for slot in SLOTS]
+        self.assertGreater(min(row["item_id"] for row in data["appearance"]["equipment"]), 65535)
+        saved = self.create(data)
+        path = f"/api/characters/{saved['id']}"
+        update = self.client.put(path, json={**data, "revision": saved["revision"]}, headers=self.headers)
+        self.assertEqual(update.status_code, 200, update.text)
+        current = update.json()
+        self.assertEqual(current["appearance"], data["appearance"])
+        self.assertEqual(self.client.get(path).json(), current)
+        appearance = self.client.get(path + "/appearance")
+        self.assertEqual(appearance.status_code, 200, appearance.text)
+        self.assertEqual(appearance.json()["appearance"], data["appearance"])
+        bundle = self.client.get(path + "/bundle.zip")
+        self.assertEqual(bundle.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(bundle.content)) as archive:
+            self.assertEqual(json.loads(archive.read("npc_appearances/901035.json"))["appearance"], data["appearance"])
+            self.assertEqual(json.loads(archive.read("character-studio-draft.json")), current)
+        backup = self.client.get(path + "/draft")
+        imported = self.client.post("/api/import-draft", json=backup.json(), headers=self.headers)
+        self.assertEqual(imported.status_code, 201, imported.text)
+        self.assertEqual(imported.json()["appearance"], data["appearance"])
+
+        forged = copy.deepcopy(data)
+        forged["appearance"]["equipment"][0]["display_id"] += 1
+        self.assertEqual(self.client.post("/api/characters", json=forged, headers=self.headers).status_code, 422)
+        self.assertEqual(self.client.put(path, json={**forged, "revision": current["revision"]}, headers=self.headers).status_code, 422)
+        self.assertEqual(self.client.get(path).json(), current)
+
+    def test_warm_catalog_atomic_replacement_revokes_old_gear_even_with_same_size_and_mtime(self):
+        gear = {"slot": "head", "item_id": 100, "display_id": 500}
+        data = draft()
+        data["appearance"]["equipment"] = [gear]
+        self.assertEqual(self.client.get("/api/catalog").status_code, 200)
+        saved = self.create(data)
+        path = f"/api/characters/{saved['id']}"
+        self.assertEqual(self.client.get(path + "/appearance").status_code, 200)
+        previous = self.catalog_path.stat()
+        replacement = fixture_catalog()
+        replacement["equipment"][0]["display_id"] = 999
+        staging = self.root / "catalog-next.json"
+        staging.write_text(json.dumps(replacement), encoding="utf-8")
+        self.assertEqual(staging.stat().st_size, previous.st_size)
+        os.utime(staging, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        staging.replace(self.catalog_path)
+
+        response = self.client.get("/api/catalog")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["equipment"][0]["display_id"], 999)
+        self.assertEqual(self.client.post("/api/characters", json=data, headers=self.headers).status_code, 422)
+        self.assertEqual(self.client.put(path, json={**data, "revision": saved["revision"]}, headers=self.headers).status_code, 422)
+        for suffix in ("profile", "appearance", "bundle.zip"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.client.get(path + "/" + suffix).status_code, 422)
+        self.assertEqual(self.client.get(path + "/draft").status_code, 200)
+        self.assertEqual(self.client.get(path).json(), saved)
+        replacement_data = copy.deepcopy(data)
+        replacement_data["appearance"]["equipment"][0]["display_id"] = 999
+        self.create(replacement_data)
+
+    def test_warm_catalog_removal_or_corruption_never_authorizes_stale_equipment(self):
+        data = draft()
+        data["appearance"]["equipment"] = [{"slot": "head", "item_id": 100, "display_id": 500}]
+        saved = self.create(data)
+        path = f"/api/characters/{saved['id']}"
+        for invalid in (None, b"not-json", b'{"schema_version":1,"races":[{}],"equipment":[null]}'):
+            with self.subTest(invalid=invalid):
+                self.catalog_path.write_text(json.dumps(fixture_catalog()), encoding="utf-8")
+                self.assertEqual(self.client.get("/api/catalog").status_code, 200)
+                self.assertEqual(self.client.get(path + "/appearance").status_code, 200)
+                if invalid is None:
+                    self.catalog_path.unlink()
+                else:
+                    self.catalog_path.write_bytes(invalid)
+                self.assertEqual(self.client.get("/api/catalog").status_code, 503)
+                self.assertEqual(self.client.post("/api/characters", json=data, headers=self.headers).status_code, 503)
+                self.assertEqual(self.client.put(path, json={**data, "revision": saved["revision"]}, headers=self.headers).status_code, 503)
+                self.assertEqual(self.client.post("/api/import-draft", json=saved, headers=self.headers).status_code, 503)
+                for suffix in ("profile", "appearance", "bundle.zip"):
+                    self.assertEqual(self.client.get(path + "/" + suffix).status_code, 503)
+                self.assertEqual(self.client.get(path + "/draft").status_code, 200)
+                self.assertEqual(self.client.get(path).json(), saved)
+
     def test_source_appearance_is_used_only_with_matching_identity(self):
         (self.sources / "901035.json").write_text(json.dumps(native()), encoding="utf-8")
         appearance = draft()["appearance"]
