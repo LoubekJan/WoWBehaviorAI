@@ -26,6 +26,23 @@ let generationRequest;
 let generationValidation;
 let generationProposal;
 let generationPreferredModel = '';
+let deploymentCapabilities = {available: false, appearance_supported: false, reason: 'Zjišťuji možnosti přímého nasazení…'};
+let deploymentCharacter = {character_id: '', available: false, loading: false, reason: ''};
+let deploymentCapabilitiesVersion = 0;
+let deploymentCharacterVersion = 0;
+let deploymentCatalogVersion = 0;
+let deploymentPreviewVersion = 0;
+let deploymentPreviewRequest;
+let deploymentPreview;
+let deploymentPreviewTimer;
+let deploymentCommit;
+let deploymentDialogJobId = '';
+const deploymentJobs = new Map();
+const deploymentLatestByCharacter = new Map();
+const deploymentPolls = new Map();
+const deploymentPollNotes = new Map();
+const deploymentTerminalStates = new Set(['succeeded', 'failed', 'rolled_back']);
+const deploymentStates = {queued: 'Čeká ve frontě', validating: 'Ověřování karty', stopping: 'Zastavování světa', installing: 'Instalace postavy', starting: 'Spouštění světa', succeeded: 'Nasazeno', failed: 'Nasazení selhalo', rolled_back: 'Původní stav obnoven'};
 const authorLabels = {role: 'Povolání / role', faction: 'Frakce', age: 'Věk / životní období', home: 'Domov a prostředí', traits: 'Povahové rysy', values: 'Hodnoty a zásady', goals: 'Cíle a přání', fears: 'Obavy a slabosti', relationships: 'Vztahy a společné vzpomínky', notes: 'Další podklady a tajemství'};
 const equipmentPageSize = 120;
 const equipmentNumbers = new Intl.NumberFormat('cs');
@@ -72,13 +89,19 @@ async function api(path, options = {}) {
   catch { throw new Error('Server ateliéru není dostupný. Návrh v otevřeném okně zůstává zachovaný.'); }
   let data;
   try { data = await response.json(); } catch { throw new Error('Server neposlal platnou odpověď.'); }
-  if (!response.ok) throw new Error(response.status === 409 ? 'Tuto kartu mezitím změnil někdo jiný. Zálohuj si návrh a obnov stránku před dalším uložením.' : errorText(data));
+  if (!response.ok) {
+    const saveConflict = response.status === 409 && method === 'PUT' && /^\/api\/characters\/[^/]+$/.test(path);
+    const error = new Error(saveConflict ? 'Tuto kartu mezitím změnil někdo jiný. Zálohuj si návrh a obnov stránku před dalším uložením.' : errorText(data));
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 
 async function task(fn) {
   if (busy) return;
   busy = true;
+  updateDeploymentControls();
   $('#save-character').disabled = true;
   $('#character-form').inert = true;
   $('.library').inert = true;
@@ -91,6 +114,7 @@ async function task(fn) {
     $('#character-form').inert = false;
     $('.library').inert = false;
     $('#duplicate-character').disabled = false;
+    updateDeploymentControls();
   }
 }
 
@@ -301,6 +325,11 @@ function residentProfile() {
   return ['residents-v10', 'residents-v11', 'living-v11', 'living-v12'].includes(catalog.target_registry?.profile);
 }
 
+function appearanceSupported() {
+  return typeof catalog.appearance_supported === 'boolean' ? catalog.appearance_supported
+    : !residentProfile() || catalog.target_registry?.profile === 'living-v12';
+}
+
 function completion() {
   const checks = [!!current.card.name.trim() && current.card.name.length <= 32 && bytes(current.card.name) <= 80,
     !!current.card.personality.trim() && bytes(current.card.personality) <= 2048,
@@ -378,7 +407,7 @@ function renderTargets() {
     $(`#${id}`).setAttribute('aria-describedby', 'target-status');
   }
   const resident = residentProfile();
-  if (resident) {
+  if (resident && !appearanceSupported()) {
     $('#export-appearance').disabled = true;
     $('#export-appearance').title = 'Obyvatelé používají původní herní vzhled. Návrh vzhledu zůstává uložený v draftu.';
   }
@@ -397,7 +426,10 @@ function renderTargets() {
   $('#template-status').textContent = template.reason;
   $('#template-entry-summary').textContent = template.eligible ? `Vlastní šablona ${template.entry} · výchozí šablona ${template.base_entry} · Spawn ID ${current.card.spawn_id}` : 'Identita se vytvoří z ověřeného cíle; zadávání vlastního čísla není potřeba.';
   $('#bundle-heading').textContent = full ? 'Úplný balíček postavy' : 'Karta a vzhled';
-  $('#bundle-description').textContent = resident ? 'Vlastní herní jméno a šablona, osobnost, životopis a postup nasazení. Návrh vzhledu se uloží v draftu.' : full ? 'Vlastní herní jméno a šablona, vzhled, osobnost, životopis a postup nasazení.' : 'Starší profil: bez vlastní herní šablony a změny jména nad NPC.';
+  $('#bundle-description').textContent = resident && !appearanceSupported() ? 'Vlastní herní jméno a šablona, osobnost, životopis a postup nasazení. Návrh vzhledu se uloží v draftu.' : full ? 'Vlastní herní jméno a šablona, vzhled, výbava, osobnost, životopis a postup nasazení.' : 'Starší profil: bez vlastní herní šablony a změny jména nad NPC.';
+  $('#export-integration-text').textContent = resident && !appearanceSupported()
+    ? 'Balíček předej do řízeného nasazení. Obyvatelé tohoto profilu mají samostatné jméno a šablonu; používají původní herní vzhled. Návrh vzhledu zůstává v uložené kartě.'
+    : 'Úplnou uloženou kartu můžeš nasadit tlačítkem Nasadit na server nebo stáhnout jako balíček. Nasazení použije jméno, charakter, vzhled i výbavu. Zapnutí LLM řízení je samostatné nastavení.';
 }
 
 function renderSummary() {
@@ -434,6 +466,7 @@ function renderSummary() {
   $('#completion-bar').style.width = `${count * 100 / checklist.length}%`;
   $('#delete-character').hidden = !current.id;
   renderTargets();
+  updateDeploymentControls();
   const key = JSON.stringify(current.appearance);
   if (key !== previewKey) {
     clearTimeout(previewTimer);
@@ -443,7 +476,11 @@ function renderSummary() {
   }
 }
 
-function changed() { dirty = true; renderSummary(); }
+function changed() {
+  dirty = true;
+  invalidateDeploymentPreview('Karta se změnila. Před nasazením ji ulož a připrav nový náhled.');
+  renderSummary();
+}
 
 function renderLibrary() {
   $('#library-count').textContent = characters.length;
@@ -471,12 +508,15 @@ function selectCharacter(doc) {
   equipmentPages.clear();
   ++selectionVersion;
   invalidateGeneration();
+  invalidateDeploymentPreview();
+  if ($('#deployment-dialog').open) $('#deployment-dialog').close();
   current = clone(doc);
   current.authoring = {...defaults().authoring, ...current.authoring};
   dirty = false;
   previewKey = '';
   renderForm();
   renderLibrary();
+  loadCharacterDeployment();
 }
 
 async function save() {
@@ -524,12 +564,372 @@ function downloadBlob(blob, name) {
 async function exportFile(kind) {
   readForm();
   if (!targetStatus().eligible) { showTab('export'); throw new Error(targetStatus().reason); }
-  if (kind === 'appearance' && residentProfile()) throw new Error('Obyvatelé používají původní herní vzhled. Návrh vzhledu lze uložit v draftu.');
+  if (kind === 'appearance' && residentProfile() && !appearanceSupported()) throw new Error('Obyvatelé tohoto profilu používají původní herní vzhled. Návrh vzhledu lze uložit v draftu.');
   const completeTemplate = kind === 'template' || (kind === 'bundle.zip' && supportsTemplates());
   if (completeTemplate && !templateStatus().eligible) { showTab('export'); throw new Error(templateStatus().reason); }
   if (completion().slice(0, 4).some(ready => !ready)) { showTab('export'); throw new Error('Před exportem doplň jméno, osobnost, životopis a platnou identitu NPC.'); }
   if (dirty || !current.id) await save();
   await download(`/api/characters/${current.id}/${kind}`);
+}
+
+function deploymentTimestamp(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value < 1e12 ? value * 1000 : value;
+  if (typeof value === 'string' && /^\d+$/.test(value)) return deploymentTimestamp(Number(value));
+  return typeof value === 'string' ? Date.parse(value) : NaN;
+}
+
+function deploymentUuid(value) {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+function deploymentDraftFingerprint() {
+  readForm();
+  return JSON.stringify({id: current.id || '', revision: current.revision || 0,
+    card: current.card, appearance: current.appearance, authoring: current.authoring});
+}
+
+function deploymentSourceMatches(source) {
+  return source.selection === selectionVersion && current.id === source.character_id
+    && current.revision === source.revision && !dirty && deploymentDraftFingerprint() === source.draft;
+}
+
+function deploymentReadiness() {
+  if (!current.id || !Number.isInteger(current.revision)) return {eligible: false, reason: 'Nejdřív kartu ulož. Přímé nasazení pracuje s konkrétní uloženou revizí.'};
+  if (dirty) return {eligible: false, reason: 'Máš neuložené změny. Nejdřív je ulož, potom připrav nasazení.'};
+  if (busy) return {eligible: false, reason: 'Probíhá jiná operace s kartou. Počkej na její dokončení.'};
+  if (deploymentPreviewRequest) return {eligible: false, reason: 'Připravuji ověřený náhled nasazení…'};
+  if (!completion().slice(0, 3).every(Boolean)) return {eligible: false, reason: 'Doplň platné jméno, osobnost a životopis a kartu ulož.'};
+  if (!targetStatus().eligible) return {eligible: false, reason: targetStatus().reason};
+  if (supportsTemplates() && !templateStatus().eligible) return {eligible: false, reason: templateStatus().reason};
+  if (deploymentCommit) return {eligible: false, reason: 'Předávám potvrzené nasazení serveru. Počkej na potvrzení přijetí úlohy.'};
+  const activeJob = [...deploymentJobs.values()].find(job => !deploymentTerminalStates.has(job.state));
+  if (activeJob) {
+    const name = activeJob.requested_name || characters.find(item => item.id === activeJob.character_id)?.card.name;
+    return {eligible: false, reason: activeJob.character_id === current.id
+      ? 'Na serveru už probíhá nasazení této karty. Jeho stav se průběžně obnovuje níže.'
+      : `Na serveru už probíhá nasazení ${name ? `karty „${name}“` : 'jiné karty'}. Jeho stav najdeš po výběru této karty v knihovně.`};
+  }
+  if (deploymentCapabilities.available !== true) return {eligible: false, reason: deploymentCapabilities.reason || 'Přímé nasazení není na tomto serveru dostupné.'};
+  if (deploymentCapabilities.appearance_supported !== true) return {eligible: false, reason: 'Tento server zatím nepodporuje přímé nasazení celé postavy včetně vzhledu a výbavy.'};
+  if (deploymentCharacter.character_id !== current.id || deploymentCharacter.loading) return {eligible: false, reason: 'Ověřuji možnosti nasazení této uložené karty…'};
+  if (deploymentCharacter.available !== true) return {eligible: false, reason: deploymentCharacter.reason || 'Tuto kartu nyní nelze přímo nasadit.'};
+  return {eligible: true, reason: `Uložená revize ${current.revision} je připravená. Před nasazením zkontroluješ cílovou postavu, vzhled i restart světa.`};
+}
+
+function invalidateDeploymentPreview(message = '') {
+  ++deploymentPreviewVersion;
+  clearTimeout(deploymentPreviewTimer);
+  deploymentPreviewRequest?.abort(); deploymentPreviewRequest = null;
+  deploymentPreview = null;
+  $('#confirm-deployment').disabled = true;
+  if ($('#deployment-dialog').open && !deploymentDialogJobId && !deploymentCommit) {
+    $('#deployment-dialog-status').textContent = message;
+    $('#renew-deployment-preview').hidden = false;
+  }
+}
+
+function updateDeploymentControls() {
+  const readiness = deploymentReadiness();
+  for (const id of ['deploy-character-header', 'deploy-character-export']) {
+    const button = $(`#${id}`);
+    button.disabled = !readiness.eligible;
+    button.title = readiness.reason;
+  }
+  $('#deployment-readiness').textContent = readiness.reason;
+  $('#deployment-export-readiness').textContent = readiness.reason;
+  $('#deployment-readiness').classList.toggle('ready', readiness.eligible);
+  const canConfirm = deploymentPreview && !deploymentPreviewRequest && !deploymentCommit
+    && readiness.eligible && deploymentSourceMatches(deploymentPreview.source)
+    && deploymentPreview.expiresAt > Date.now();
+  $('#confirm-deployment').disabled = !canConfirm;
+  renderDeploymentStatus();
+}
+
+async function loadDeploymentCapabilities() {
+  const version = ++deploymentCapabilitiesVersion;
+  try {
+    const result = await api('/api/deployment');
+    if (version !== deploymentCapabilitiesVersion) return;
+    deploymentCapabilities = result;
+  } catch (error) {
+    if (version !== deploymentCapabilitiesVersion) return;
+    deploymentCapabilities = {available: false, appearance_supported: false,
+      reason: error.status === 404 ? 'Přímé nasazení není na serveru připravené.' : error.message};
+  }
+  updateDeploymentControls();
+}
+
+function checkedDeploymentJob(value, characterId) {
+  if (!value || !deploymentUuid(value.id) || typeof value.character_id !== 'string'
+      || (characterId && value.character_id !== characterId) || !Object.hasOwn(deploymentStates, value.state)
+      || !Number.isInteger(value.revision) || value.revision < 1) throw new Error('Server nevrátil platný stav nasazení. Obnov stav a zkus to znovu.');
+  return value;
+}
+
+function registerDeploymentJob(value, {latest = false, origin = 'poll'} = {}) {
+  const job = checkedDeploymentJob(value);
+  const previous = deploymentJobs.get(job.id);
+  const previousTime = deploymentTimestamp(previous?.updated_at), incomingTime = deploymentTimestamp(job.updated_at);
+  if (previous && (deploymentTerminalStates.has(previous.state) && !deploymentTerminalStates.has(job.state)
+      || Number.isFinite(previousTime) && Number.isFinite(incomingTime) && previousTime > incomingTime)) return previous;
+  const merged = {...previous, ...job};
+  deploymentJobs.set(job.id, merged);
+  if (latest || !deploymentLatestByCharacter.has(job.character_id)) deploymentLatestByCharacter.set(job.character_id, job.id);
+  deploymentPollNotes.delete(job.id);
+  updateDeploymentControls();
+  if (deploymentTerminalStates.has(job.state)) {
+    const poll = deploymentPolls.get(job.id);
+    if (poll) { clearTimeout(poll.timer); poll.controller?.abort(); deploymentPolls.delete(job.id); }
+    const justFinished = previous && !deploymentTerminalStates.has(previous.state) || origin === 'commit';
+    if (justFinished) {
+      if (current.id === job.character_id) toast(job.state === 'succeeded' ? 'Postava je nasazená. Znovu se přihlas do WoW.' : job.state === 'rolled_back' ? 'Nasazení se nezdařilo; server obnovil původní stav.' : 'Nasazení se nezdařilo. Podrobnosti jsou ve stavu nasazení.', job.state !== 'succeeded');
+      refreshDeploymentCatalog();
+      loadDeploymentCapabilities();
+      if (current.id === job.character_id) loadCharacterDeployment();
+    }
+  } else ensureDeploymentPoll(job);
+  return merged;
+}
+
+async function loadCharacterDeployment({resume = false} = {}) {
+  const characterId = current.id || '';
+  const version = ++deploymentCharacterVersion;
+  if (!characterId) {
+    deploymentCharacter = {character_id: '', available: false, loading: false, reason: ''};
+    updateDeploymentControls(); return;
+  }
+  const beforeLatest = deploymentLatestByCharacter.get(characterId);
+  deploymentCharacter = {character_id: characterId, available: false, loading: true, reason: ''};
+  updateDeploymentControls();
+  try {
+    const result = await api(`/api/characters/${encodeURIComponent(characterId)}/deployment`);
+    if (result.latest) {
+      const job = checkedDeploymentJob(result.latest, characterId);
+      const nowLatest = deploymentLatestByCharacter.get(characterId);
+      registerDeploymentJob(job, {latest: !nowLatest || nowLatest === beforeLatest || nowLatest === job.id, origin: 'latest'});
+      if (resume && !deploymentTerminalStates.has(job.state)) ensureDeploymentPoll(job, true);
+    } else if (deploymentLatestByCharacter.get(characterId) === beforeLatest) {
+      deploymentLatestByCharacter.delete(characterId);
+      if (beforeLatest && result.available === true && !deploymentPolls.has(beforeLatest)) {
+        deploymentJobs.delete(beforeLatest); deploymentPollNotes.delete(beforeLatest);
+      }
+    }
+    if (version !== deploymentCharacterVersion || current.id !== characterId) return;
+    deploymentCharacter = {character_id: characterId, loading: false, available: result.available === true, reason: result.reason || ''};
+  } catch (error) {
+    if (version !== deploymentCharacterVersion || current.id !== characterId) return;
+    deploymentCharacter = {character_id: characterId, loading: false, available: false,
+      reason: error.status === 404 ? 'Přímé nasazení této karty není dostupné.' : error.message};
+  }
+  updateDeploymentControls();
+}
+
+function deploymentJobMessage(job) {
+  const fallback = {queued: 'Nasazení čeká ve frontě.', validating: 'Server ověřuje uloženou kartu a její cíl.', stopping: 'Herní svět se zastavuje.', installing: 'Instaluje se karta, vzhled a výbava postavy.', starting: 'Herní svět se znovu spouští.', succeeded: 'Postava je nasazená. Znovu se přihlas do WoW, aby se načetlo jméno a nový vzhled.', failed: 'Nasazení se nezdařilo. Podrobnosti jsou ve zprávě serveru.', rolled_back: 'Nasazení se nezdařilo; server obnovil původní stav.'};
+  return typeof job.message === 'string' && job.message ? job.message : fallback[job.state];
+}
+
+function renderDeploymentStatus() {
+  const latestId = deploymentLatestByCharacter.get(current.id);
+  const job = deploymentJobs.get(latestId);
+  $('#deployment-status-card').hidden = !job;
+  if (job) {
+    $('#deployment-status-title').textContent = `Nasazení uložené revize ${job.revision}`;
+    $('#deployment-status-state').textContent = deploymentStates[job.state];
+    $('#deployment-status-state').dataset.state = job.state;
+    $('#deployment-status-message').textContent = deploymentJobMessage(job);
+    $('#deployment-status-note').textContent = deploymentPollNotes.get(job.id) || (job.state === 'succeeded'
+      ? 'Pro nový vzhled a případnou změnu jména se znovu přihlas do hry.'
+      : !deploymentTerminalStates.has(job.state) ? 'Nasazuje se tato uložená revize. Další úpravy návrhu se do této úlohy nepřidají.' : 'Uložený návrh v ateliéru zůstává zachovaný.');
+  }
+  if ($('#deployment-dialog').open && deploymentDialogJobId) {
+    const dialogJob = deploymentJobs.get(deploymentDialogJobId);
+    if (dialogJob) {
+      $('#deployment-dialog-job-state').textContent = deploymentStates[dialogJob.state];
+      $('#deployment-dialog-job-state').dataset.state = dialogJob.state;
+      $('#deployment-dialog-job-message').textContent = deploymentJobMessage(dialogJob);
+      $('#deployment-dialog-job-note').textContent = deploymentPollNotes.get(dialogJob.id) || (deploymentTerminalStates.has(dialogJob.state)
+        ? dialogJob.state === 'succeeded' ? 'Znovu se přihlas do WoW. Karta v ateliéru zůstává uložená.' : 'Podrobnosti případného obnovení jsou ve zprávě serveru.'
+        : 'Okno můžeš zavřít; nasazení bude pokračovat na serveru. Stav najdeš u této postavy i po obnovení stránky.');
+    }
+  }
+}
+
+function ensureDeploymentPoll(job, restart = false) {
+  if (deploymentTerminalStates.has(job.state)) return;
+  if (deploymentPolls.has(job.id) && !restart) return;
+  const previous = deploymentPolls.get(job.id);
+  if (previous) { clearTimeout(previous.timer); previous.controller?.abort(); }
+  const poll = {deadline: Date.now() + 15 * 60 * 1000, timer: null, controller: null};
+  deploymentPolls.set(job.id, poll);
+  const tick = async () => {
+    if (deploymentPolls.get(job.id) !== poll) return;
+    if (Date.now() >= poll.deadline) {
+      deploymentPolls.delete(job.id);
+      deploymentPollNotes.set(job.id, 'Automatická kontrola stavu byla po 15 minutách pozastavena. Úloha může dál běžet na serveru; použij Obnovit stav.');
+      renderDeploymentStatus(); return;
+    }
+    const controller = new AbortController(); poll.controller = controller;
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const result = checkedDeploymentJob(await api(`/api/deployments/${encodeURIComponent(job.id)}`, {signal: controller.signal}), job.character_id);
+      if (deploymentPolls.get(job.id) !== poll) return;
+      if (result.id !== job.id) throw new Error('Server vrátil jinou úlohu nasazení.');
+      registerDeploymentJob(result);
+    } catch (error) {
+      if (deploymentPolls.get(job.id) !== poll) return;
+      if (error.status === 404 || error.status === 410) {
+        deploymentPolls.delete(job.id);
+        deploymentPollNotes.set(job.id, 'Úloha již není v historii serveru. Obnov aktuální stav této postavy.');
+        renderDeploymentStatus(); return;
+      }
+      deploymentPollNotes.set(job.id, 'Stav se teď nepodařilo načíst. Kontrolu zkusím znovu; nasazení na serveru tím není zrušené.');
+      renderDeploymentStatus();
+    } finally { clearTimeout(timeout); if (poll.controller === controller) poll.controller = null; }
+    if (deploymentPolls.get(job.id) === poll) poll.timer = setTimeout(tick, 2000);
+  };
+  poll.timer = setTimeout(tick, 1500);
+}
+
+async function refreshDeploymentCatalog() {
+  const version = ++deploymentCatalogVersion;
+  try {
+    const next = await api('/api/catalog');
+    if (version !== deploymentCatalogVersion) return;
+    if (!Array.isArray(next.races) || !Array.isArray(next.equipment)) return;
+    readForm();
+    catalog = next;
+    indexEquipment();
+    // Refresh labels/capabilities, never replace current, saved revisions or
+    // editable form values while the author may be working on another card.
+    renderSummary();
+  } catch { /* The completed job remains visible; manual refresh can retry. */ }
+}
+
+function renderDeploymentPreview(value) {
+  $('#deployment-preview-name').textContent = value.name;
+  $('#deployment-preview-title').textContent = value.title || 'Bez podtitulu';
+  $('#deployment-preview-revision').textContent = String(value.revision);
+  $('#deployment-preview-target').textContent = `${value.spawn_id} · mapa ${value.map_id}`;
+  $('#deployment-preview-replaces').textContent = value.replaces_name
+    ? value.replaces_name === value.name ? `Aktualizuje existující postavu „${value.replaces_name}“.` : `Nahradí postavu „${value.replaces_name}“.`
+    : 'Aktualizuje vybrané existující NPC.';
+  const appearance = value.appearance;
+  const raceName = catalog.races.find(row => row.id === appearance.race)?.name || `Rasa ${appearance.race}`;
+  $('#deployment-preview-appearance').textContent = `${raceName} · ${appearance.gender === 1 ? 'žena' : 'muž'} · odstín kůže ${appearance.skin + 1} · obličej ${appearance.face + 1} · účes ${appearance.hair_style + 1} · barva vlasů ${appearance.hair_color + 1} · vousy / doplňky ${appearance.facial_hair + 1}`;
+  const gear = Array.isArray(appearance.equipment) ? appearance.equipment : [];
+  $('#deployment-preview-equipment').replaceChildren(...(gear.length ? gear.map(item => {
+    const label = equipmentById.get(`${item.slot}:${item.item_id}`)?.label || `Předmět #${item.item_id}`;
+    const slot = catalog.equipment_slots.find(row => slotId(row) === item.slot);
+    return el('li', `${slot ? slotName(slot) : item.slot}: ${label} · ${item.item_id}`);
+  }) : [el('li', 'Bez výbavy.')]));
+  $('#deployment-preview-expires').textContent = `Potvrzení platí do ${new Date(deploymentPreview.expiresAt).toLocaleTimeString('cs', {hour: '2-digit', minute: '2-digit'})}.`;
+  $('#deployment-preview-content').hidden = false;
+  $('#deployment-dialog-job').hidden = true;
+  $('#confirm-deployment').hidden = false;
+  $('#renew-deployment-preview').hidden = true;
+}
+
+async function openDeploymentPreview() {
+  readForm();
+  const readiness = deploymentReadiness();
+  if (!readiness.eligible) { toast(readiness.reason, true); return; }
+  invalidateDeploymentPreview();
+  deploymentDialogJobId = '';
+  const source = {character_id: current.id, revision: current.revision, selection: selectionVersion, draft: deploymentDraftFingerprint()};
+  const version = deploymentPreviewVersion;
+  const controller = new AbortController(); deploymentPreviewRequest = controller;
+  $('#deployment-preview-content').hidden = true;
+  $('#deployment-dialog-job').hidden = true;
+  $('#confirm-deployment').hidden = false;
+  $('#renew-deployment-preview').hidden = true;
+  $('#deployment-dialog-status').textContent = 'Připravuji ověřený náhled uložené karty…';
+  if (!$('#deployment-dialog').open) $('#deployment-dialog').showModal();
+  updateDeploymentControls();
+  try {
+    const value = await api(`/api/characters/${encodeURIComponent(source.character_id)}/deployment-preview`, {
+      method: 'POST', signal: controller.signal, body: JSON.stringify({revision: source.revision})});
+    if (deploymentPreviewRequest !== controller || version !== deploymentPreviewVersion || !$('#deployment-dialog').open || !deploymentSourceMatches(source)) return;
+    const expiresAt = deploymentTimestamp(value.expires_at);
+    if (!deploymentUuid(value.id) || value.character_id !== source.character_id || value.revision !== source.revision
+        || !/^[a-f0-9]{64}$/i.test(value.draft_sha256 || '') || typeof value.confirmation !== 'string' || !value.confirmation
+        || value.spawn_id !== current.card.spawn_id || value.map_id !== current.card.map_id
+        || !value.appearance || !Array.isArray(value.appearance.equipment) || typeof value.name !== 'string'
+        || !Number.isFinite(expiresAt) || expiresAt <= Date.now() || value.requires_restart !== true) throw new Error('Server nevrátil platný náhled celé uložené karty. Obnov náhled a zkus to znovu.');
+    deploymentPreview = {value, source, expiresAt};
+    renderDeploymentPreview(value);
+    $('#deployment-dialog-status').textContent = 'Zkontroluj uloženou revizi, cílové NPC a vzhled. Nasazení začne až potvrzením tlačítka níže.';
+    deploymentPreviewTimer = setTimeout(() => {
+      if (deploymentPreview?.value.id === value.id) invalidateDeploymentPreview('Platnost potvrzení vypršela. Připrav nový náhled uložené karty.');
+    }, Math.min(expiresAt - Date.now() + 10, 2147483647));
+  } catch (error) {
+    if (deploymentPreviewRequest === controller && version === deploymentPreviewVersion) {
+      $('#deployment-dialog-status').textContent = error.message;
+      $('#renew-deployment-preview').hidden = false;
+    }
+  } finally {
+    if (deploymentPreviewRequest === controller) deploymentPreviewRequest = null;
+    updateDeploymentControls();
+  }
+}
+
+async function confirmDeployment() {
+  if ($('#confirm-deployment').disabled || !deploymentPreview || deploymentCommit) return;
+  const preview = deploymentPreview;
+  if (!deploymentReadiness().eligible || !deploymentSourceMatches(preview.source) || preview.expiresAt <= Date.now()) {
+    invalidateDeploymentPreview('Karta se změnila nebo platnost potvrzení vypršela. Připrav nový náhled.'); return;
+  }
+  const submitted = {revision: preview.value.revision, draft_sha256: preview.value.draft_sha256,
+    id: preview.value.id, confirmation: preview.value.confirmation};
+  const operation = {character_id: preview.source.character_id, revision: preview.source.revision, name: preview.value.name};
+  deploymentCommit = operation;
+  $('#deployment-dialog-status').textContent = 'Předávám potvrzené nasazení serveru…';
+  $('#renew-deployment-preview').hidden = true;
+  updateDeploymentControls();
+  try {
+    // Closing this window does not cancel an authorized durable server job.
+    // Always record the response, even if another card has since been selected.
+    const job = checkedDeploymentJob(await api(`/api/characters/${encodeURIComponent(operation.character_id)}/deploy`, {
+      method: 'POST', body: JSON.stringify(submitted)}), operation.character_id);
+    if (job.revision !== operation.revision || typeof job.draft_sha256 === 'string' && job.draft_sha256 !== preview.value.draft_sha256) throw new Error('Server vrátil nasazení jiné revize. Obnov stav této postavy.');
+    clearTimeout(deploymentPreviewTimer); deploymentPreview = null;
+    const recorded = registerDeploymentJob({...job, draft_sha256: job.draft_sha256 || preview.value.draft_sha256, requested_name: operation.name}, {latest: true, origin: 'commit'});
+    if ($('#deployment-dialog').open && current.id === operation.character_id) {
+      deploymentDialogJobId = recorded.id;
+      $('#deployment-preview-content').hidden = true;
+      $('#deployment-dialog-job').hidden = false;
+      $('#confirm-deployment').hidden = true;
+      $('#deployment-dialog-status').textContent = 'Potvrzené nasazení převzal server.';
+      renderDeploymentStatus();
+    }
+  } catch (error) {
+    const message = `Nasazení se nepodařilo potvrdit: ${error.message}`;
+    if ($('#deployment-dialog').open && current.id === operation.character_id) $('#deployment-dialog-status').textContent = message;
+    else toast(message, true);
+    // A lost HTTP response must never cause an automatic second deployment.
+    // Reconcile the durable latest job instead, while preserving all draft data.
+    try {
+      const result = await api(`/api/characters/${encodeURIComponent(operation.character_id)}/deployment`);
+      if (result.latest) {
+        const job = checkedDeploymentJob(result.latest, operation.character_id);
+        registerDeploymentJob(job, {latest: true, origin: 'latest'});
+        if (job.revision === operation.revision && job.draft_sha256 === preview.value.draft_sha256
+            && $('#deployment-dialog').open && current.id === operation.character_id) {
+          deploymentDialogJobId = job.id;
+          $('#deployment-preview-content').hidden = true;
+          $('#deployment-dialog-job').hidden = false;
+          $('#confirm-deployment').hidden = true;
+          $('#deployment-dialog-status').textContent = 'Načtený poslední stav nasazení ze serveru:';
+          renderDeploymentStatus();
+        }
+      }
+    } catch { /* Keep the original error and offer explicit state refresh. */ }
+    clearTimeout(deploymentPreviewTimer); deploymentPreview = null;
+    if (!deploymentDialogJobId) $('#renew-deployment-preview').hidden = false;
+  } finally {
+    if (deploymentCommit === operation) deploymentCommit = null;
+    updateDeploymentControls();
+  }
 }
 
 function generationDraftFingerprint() {
@@ -841,6 +1241,15 @@ function setupEvents() {
   $('#generator-dialog').addEventListener('close', () => {
     ++generationModelsVersion; generationModelsLoading = false; invalidateGeneration();
   });
+  for (const id of ['deploy-character-header', 'deploy-character-export']) $(`#${id}`).addEventListener('click', openDeploymentPreview);
+  $('#renew-deployment-preview').addEventListener('click', openDeploymentPreview);
+  $('#confirm-deployment').addEventListener('click', confirmDeployment);
+  for (const id of ['deployment-status-refresh', 'deployment-dialog-refresh']) $(`#${id}`).addEventListener('click', () => {
+    loadDeploymentCapabilities(); loadCharacterDeployment({resume: true});
+  });
+  $('#deployment-dialog').addEventListener('close', () => {
+    invalidateDeploymentPreview(); deploymentDialogJobId = '';
+  });
   $('#rotate-left').addEventListener('click', () => preview?.rotate?.(-0.3));
   $('#rotate-right').addEventListener('click', () => preview?.rotate?.(0.3));
   window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
@@ -878,8 +1287,9 @@ async function init() {
       const source = catalog.source_profiles[0];
       selectCharacter({...defaults(), card: clone(source.card), appearance: clone(source.appearance)});
     } else { normalizeAppearance(); renderForm(); renderLibrary(); }
+    loadDeploymentCapabilities();
     try {
-      const module = await import('/static/model-preview.js?v=full-card-20261128-1');
+      const module = await import('/static/model-preview.js?v=direct-deploy-20261128-1');
       preview = await module.createCharacterPreview($('#model-preview'), {onStatus: setModelStatus});
       previewKey = ''; renderSummary();
     } catch {

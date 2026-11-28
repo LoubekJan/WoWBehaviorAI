@@ -292,36 +292,42 @@ NpcAgentProfile const* NpcAgentProfileCatalog::Get(AgentId id) const
 }
 
 NpcAgentCatalogIssues NpcAgentProfileCatalog::LoadRuntime(std::string const& directory,
-    RuntimeValidator const& validator, std::size_t maxAccepted)
+    RuntimeValidator const& validator, std::size_t maxAccepted, std::string const& overridesDirectory)
 {
     _profiles.clear();
     _lastError.clear();
     NpcAgentCatalogIssues issues;
     maxAccepted = std::min(maxAccepted, MaxProfiles);
-    for (auto const& path : NpcAgentCatalogLoading::Files(directory, MaxProfiles * 2, false, issues))
+    auto loadLayer = [&](std::string const& layer, bool overrides)
     {
-        auto body = NpcAgentCatalogLoading::Read(path, MaxProfileFileBytes, issues);
-        if (!body) continue;
-        NpcAgentProfile profile;
-        if (!ParseNpcAgentProfile(*body, profile))
+        for (auto const& path : NpcAgentCatalogLoading::Files(layer, MaxProfiles * 2, overrides, issues))
         {
-            issues.push_back({NpcAgentCatalogLoading::Filename(path), 0, "profile schema or identity invalid"});
-            continue;
+            auto body = NpcAgentCatalogLoading::Read(path, MaxProfileFileBytes, issues);
+            if (!body) continue;
+            NpcAgentProfile profile;
+            if (!ParseNpcAgentProfile(*body, profile))
+            {
+                issues.push_back({NpcAgentCatalogLoading::Filename(path), 0, "profile schema or identity invalid"});
+                continue;
+            }
+            uint64 id = profile.Agent.Value;
+            char const* failure = nullptr;
+            if (path.filename() != std::filesystem::path(std::to_string(id) + ".json"))
+                failure = "profile filename must equal spawn ID";
+            else if (!overrides && _profiles.find(id) != _profiles.end()) failure = "duplicate profile agent identity";
+            else if (validator) failure = validator(profile);
+            if (!failure && _profiles.find(id) == _profiles.end() && _profiles.size() >= maxAccepted)
+                failure = "eligible profile limit exceeded";
+            if (failure)
+            {
+                issues.push_back({NpcAgentCatalogLoading::Filename(path), id, failure});
+                continue;
+            }
+            _profiles.insert_or_assign(id, std::move(profile));
         }
-        uint64 id = profile.Agent.Value;
-        char const* failure = nullptr;
-        if (path.filename() != std::filesystem::path(std::to_string(id) + ".json"))
-            failure = "profile filename must equal spawn ID";
-        else if (_profiles.find(id) != _profiles.end()) failure = "duplicate profile agent identity";
-        else if (validator) failure = validator(profile);
-        if (!failure && _profiles.size() >= maxAccepted) failure = "eligible profile limit exceeded";
-        if (failure)
-        {
-            issues.push_back({NpcAgentCatalogLoading::Filename(path), id, failure});
-            continue;
-        }
-        _profiles.emplace(id, std::move(profile));
-    }
+    };
+    loadLayer(directory, false);
+    if (!overridesDirectory.empty()) loadLayer(overridesDirectory, true);
     if (!issues.empty()) _lastError = issues.front().Reason;
     return issues;
 }

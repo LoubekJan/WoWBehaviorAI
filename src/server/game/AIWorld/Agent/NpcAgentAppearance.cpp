@@ -4,11 +4,15 @@
 #include "ObjectGuid.h"
 #include "Opcodes.h"
 #include "WorldPacket.h"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -141,6 +145,30 @@ bool ParseNpcAgentAppearance(std::string_view json, NpcAgentAppearance& appearan
     return AppearanceParser(json).Parse(appearance);
 }
 
+char const* NpcAgentAppearanceBindingFailure(NpcAgentAppearance const& appearance,
+    NpcAgentAppearanceBinding const* binding)
+{
+    if (!binding) return "appearance agent is not registered";
+    if (appearance.SpawnId != binding->AgentId || appearance.SpawnId != binding->SpawnId ||
+        appearance.MapId != binding->MapId) return "appearance agent identity or map mismatch";
+    if (!binding->Controlled) return "appearance agent is not AIWorld controlled";
+    if (!binding->InMembership) return "appearance agent is outside simulation membership";
+    if (!binding->Participating) return "appearance agent participation does not allow authored visuals";
+    if (!binding->NativeSpawnMatches) return "appearance native spawn identity or map mismatch";
+    return nullptr;
+}
+
+bool NpcAgentAppearanceMatches(NpcAgentAppearance const& appearance, uint32 baseDisplay,
+    NpcAgentAppearanceVisualState const& state)
+{
+    if (!baseDisplay || state.Race != appearance.Race || state.Gender != appearance.Gender ||
+        state.DisplayId != baseDisplay || state.NativeDisplayId != baseDisplay || !state.MirrorImage) return false;
+    for (std::size_t slot = 0; slot < state.Weapons.size(); ++slot)
+        if (state.Weapons[slot] != appearance.Equipment[std::size_t(NpcAppearanceSlot::MainHand) + slot].ItemId)
+            return false;
+    return true;
+}
+
 bool NpcAppearanceSlotAccepts(NpcAppearanceSlot slot, uint32 type)
 {
     switch (slot)
@@ -205,35 +233,82 @@ NpcAgentAppearance const* NpcAgentAppearanceCatalog::Get(uint64 spawnId) const
 }
 
 NpcAgentCatalogIssues NpcAgentAppearanceCatalog::LoadRuntime(std::string const& directory,
-    RuntimeValidator const& validator)
+    RuntimeValidator const& validator, std::string const& overridesDirectory)
 {
     _appearances.clear();
     NpcAgentCatalogIssues issues;
-    for (auto const& path : NpcAgentCatalogLoading::Files(directory, MaxAppearances * 2, true, issues))
+    auto loadLayer = [&](std::string const& layer, bool overrides)
     {
-        auto body = NpcAgentCatalogLoading::Read(path, MaxFileBytes, issues);
-        if (!body) continue;
-        NpcAgentAppearance appearance;
-        if (!ParseNpcAgentAppearance(*body, appearance))
+        for (auto const& path : NpcAgentCatalogLoading::Files(layer, MaxAppearances * 2, true, issues))
         {
-            issues.push_back({NpcAgentCatalogLoading::Filename(path), 0, "appearance schema or identity invalid"});
-            continue;
+            auto body = NpcAgentCatalogLoading::Read(path, MaxFileBytes, issues);
+            if (!body) continue;
+            NpcAgentAppearance appearance;
+            if (!ParseNpcAgentAppearance(*body, appearance))
+            {
+                issues.push_back({NpcAgentCatalogLoading::Filename(path), 0, "appearance schema or identity invalid"});
+                continue;
+            }
+            uint64 id = appearance.SpawnId;
+            char const* failure = nullptr;
+            if (path.filename() != std::filesystem::path(std::to_string(id) + ".json"))
+                failure = "appearance filename must equal spawn ID";
+            else if (!overrides && _appearances.find(id) != _appearances.end()) failure = "duplicate appearance spawn identity";
+            else if (validator) failure = validator(appearance);
+            if (!failure && _appearances.find(id) == _appearances.end() && _appearances.size() >= MaxAppearances)
+                failure = "appearance count limit exceeded";
+            if (failure)
+            {
+                issues.push_back({NpcAgentCatalogLoading::Filename(path), id, failure});
+                continue;
+            }
+            _appearances.insert_or_assign(id, std::move(appearance));
         }
-        uint64 id = appearance.SpawnId;
-        char const* failure = nullptr;
-        if (path.filename() != std::filesystem::path(std::to_string(id) + ".json"))
-            failure = "appearance filename must equal spawn ID";
-        else if (_appearances.find(id) != _appearances.end()) failure = "duplicate appearance spawn identity";
-        else if (validator) failure = validator(appearance);
-        if (!failure && _appearances.size() >= MaxAppearances) failure = "appearance count limit exceeded";
-        if (failure)
-        {
-            issues.push_back({NpcAgentCatalogLoading::Filename(path), id, failure});
-            continue;
-        }
-        _appearances.emplace(id, std::move(appearance));
-    }
+    };
+    loadLayer(directory, false);
+    if (!overridesDirectory.empty()) loadLayer(overridesDirectory, true);
     return issues;
+}
+
+std::string BuildNpcAgentAppearanceReceipt(NpcAgentAppearanceCatalog const& catalog)
+{
+    std::vector<uint64> identities;
+    identities.reserve(catalog.Size());
+    for (auto const& [spawn, appearance] : catalog.Entries())
+    {
+        (void)appearance;
+        identities.push_back(spawn);
+    }
+    std::sort(identities.begin(), identities.end());
+    std::ostringstream json;
+    json.imbue(std::locale::classic());
+    json << R"({"schema_version":1,"appearances":[)";
+    bool first = true;
+    for (uint64 spawn : identities)
+    {
+        auto const& appearance = *catalog.Get(spawn);
+        if (!first) json << ',';
+        first = false;
+        json << R"({"schema_version":1,"spawn_id":)" << appearance.SpawnId
+             << R"(,"map_id":)" << appearance.MapId << R"(,"appearance":{"race":)" << uint32(appearance.Race)
+             << R"(,"gender":)" << uint32(appearance.Gender) << R"(,"class_id":)" << uint32(appearance.Class)
+             << R"(,"skin":)" << uint32(appearance.Skin) << R"(,"face":)" << uint32(appearance.Face)
+             << R"(,"hair_style":)" << uint32(appearance.HairStyle) << R"(,"hair_color":)" << uint32(appearance.HairColor)
+             << R"(,"facial_hair":)" << uint32(appearance.FacialHair) << R"(,"equipment":[)";
+        bool firstItem = true;
+        for (std::size_t slot = 0; slot < appearance.Equipment.size(); ++slot)
+        {
+            auto const& item = appearance.Equipment[slot];
+            if (!item.ItemId && !item.DisplayId) continue;
+            if (!firstItem) json << ',';
+            firstItem = false;
+            json << R"({"slot":")" << Slots[slot] << R"(","item_id":)" << item.ItemId
+                 << R"(,"display_id":)" << item.DisplayId << '}';
+        }
+        json << "]}}";
+    }
+    json << "]}\n";
+    return json.str();
 }
 
 // Keep the pure wire codec with the parser/catalog translation unit. Tests

@@ -14,6 +14,7 @@ flock -x 9
 lab_compose=(docker compose --env-file .env -f compose.yml)
 "${lab_compose[@]}" config --quiet
 mkdir -p runtime/lab/logs/auth runtime/lab/recordings runtime/lab/receipts runtime/lab/character-models
+mkdir -p runtime/lab/character-overrides runtime/lab/character-deploy/requests runtime/lab/character-deploy/status
 services="$("${lab_compose[@]}" --profile recording ps --services --status running)"
 if grep -Fxq aiworld-recorder <<< "$services"; then
   "${lab_compose[@]}" stop --timeout 30 aiworld-recorder

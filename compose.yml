@@ -30,6 +30,7 @@ x-lab-environment: &lab-environment
   LAB_NPC_AGENTS_DECISION_INTERVAL_MS: ${LAB_NPC_AGENTS_DECISION_INTERVAL_MS:-8000}
   LAB_NPC_AGENTS_MAX_IN_FLIGHT: ${LAB_NPC_AGENTS_MAX_IN_FLIGHT:-2}
   LAB_NPC_AGENTS_TIMEOUT_MS: ${LAB_NPC_AGENTS_TIMEOUT_MS:-15000}
+  LAB_CHARACTER_OVERRIDES_DIR: /workspace/runtime/lab/character-overrides
   WORLD_VIEWER_TELEMETRY_TOKEN: ${WORLD_VIEWER_TELEMETRY_TOKEN:?Set a separate lab token}
 
 services:
@@ -133,7 +134,9 @@ services:
         condition: service_healthy
     working_dir: /build/bin
     command: [python3, /workspace/tools/realm_lab/manage.py, run-world, /etc/trinitycore/worldserver.conf, /build/bin/worldserver]
-    environment: *lab-environment
+    environment:
+      <<: *lab-environment
+      LAB_CHARACTER_OVERRIDES_DIR: /runtime/characters
     volumes:
       - build-data:/build:ro
       - ./deploy/worldserver.conf:/etc/trinitycore/worldserver.conf:ro
@@ -144,6 +147,7 @@ services:
       - ./data/npc_agents:/workspace/data/npc_agents:ro
       - ./data/npc_appearances:/workspace/data/npc_appearances:ro
       - ./data/npc_templates:/workspace/data/npc_templates:ro
+      - ./runtime/lab/character-overrides:/runtime/characters:ro
       - ./sql:/workspace/sql:ro
       - ./runtime/lab/data:/runtime/data:ro
       - ./runtime/lab/logs:/runtime/logs
@@ -215,6 +219,10 @@ services:
       CHARACTER_STUDIO_MODEL_DATA_DIR: /model-data
       CHARACTER_STUDIO_AI_URL: http://ai-server:8000
       CHARACTER_STUDIO_PASSWORD: ${CHARACTER_STUDIO_PASSWORD:-}
+      CHARACTER_STUDIO_DEPLOY_ENABLED: ${CHARACTER_STUDIO_DEPLOY_ENABLED:-0}
+      CHARACTER_STUDIO_DEPLOY_REQUESTS_DIR: /deploy-requests
+      CHARACTER_STUDIO_DEPLOY_STATUS_DIR: /deploy-status
+      CHARACTER_STUDIO_OVERRIDES_DIR: /installed-characters
     volumes:
       - character-studio-data:/data
       - ./data/npc_agents:/source-profiles:ro
@@ -225,6 +233,9 @@ services:
       - ./src/server/game/AIWorld/Agent/LivingResidentsV11Locations.h:/workspace/src/server/game/AIWorld/Agent/LivingResidentsV11Locations.h:ro
       - ./src/server/game/AIWorld/Agent/LivingResidentsV12Routes.h:/workspace/src/server/game/AIWorld/Agent/LivingResidentsV12Routes.h:ro
       - ./runtime/lab/character-models:/model-data:ro
+      - ./runtime/lab/character-deploy/requests:/deploy-requests
+      - ./runtime/lab/character-deploy/status:/deploy-status:ro
+      - ./runtime/lab/character-overrides:/installed-characters:ro
     ports:
       - "${CHARACTER_STUDIO_PORT:-9092}:8000"
     healthcheck:
@@ -246,6 +257,7 @@ services:
       - build-data:/build
       - ccache-data:/ccache
       - ./runtime/lab/data:/runtime/data:ro
+      - ./runtime/lab/character-overrides:/runtime/characters:ro
       - ./runtime/lab/logs:/runtime/logs
     command: [bash]
     stdin_open: true

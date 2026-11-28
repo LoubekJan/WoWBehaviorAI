@@ -5809,6 +5809,11 @@ AIWorld.RecoveryAdviceAgents = ""
 # waiting for its next decision instead of selecting a deterministic goal.
 AIWorld.NpcAgentEnabled = 0
 AIWorld.NpcAgentProfilesDirectory = "data/npc_agents"
+# Optional persistent, per-spawn character cards and cosmetic appearances.
+# Does not enable the LLM controller or change AI World role ownership.
+AIWorld.CharacterOverridesDirectory = ""
+# Optional atomic JSON receipt of appearances accepted by the native DBC checks.
+AIWorld.CharacterAppearanceReceiptFile = ""
 # Minimum decision interval: 2000 ms. At most four requests may be in flight.
 AIWorld.NpcAgentDecisionIntervalMs = 8000
 AIWorld.NpcAgentMaxInFlight = 2

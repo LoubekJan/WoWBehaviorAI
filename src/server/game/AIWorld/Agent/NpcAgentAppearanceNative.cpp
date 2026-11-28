@@ -41,6 +41,15 @@ bool ApplyNpcAgentAppearance(Creature& creature, NpcAgentAppearance const& appea
         creature.HasAuraType(SPELL_AURA_CLONE_CASTER)) return false;
     uint32 display = NativeNpcAgentAppearanceDisplay(appearance);
     if (!display) return false;
+    NpcAgentAppearanceVisualState state;
+    state.Race = creature.GetRace();
+    state.Gender = uint8(creature.GetGender());
+    state.DisplayId = creature.GetDisplayId();
+    state.NativeDisplayId = creature.GetNativeDisplayId();
+    state.MirrorImage = creature.HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE);
+    for (std::size_t slot = 0; slot < state.Weapons.size(); ++slot)
+        state.Weapons[slot] = creature.GetVirtualItemId(uint32(slot));
+    if (NpcAgentAppearanceMatches(appearance, display, state)) return true;
     creature.SetRace(appearance.Race);
     creature.SetGender(Gender(appearance.Gender));
     creature.SetDisplayId(display);

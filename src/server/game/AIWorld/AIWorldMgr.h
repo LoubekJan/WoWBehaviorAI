@@ -389,6 +389,9 @@ class TC_GAME_API AIWorldMgr
 
     private:
         void InitializeNpcAgentTemplateAliases();
+        void InitializeNpcAgentAppearances();
+        char const* NpcAgentAppearanceFailure(NpcAgentAppearance const& appearance) const;
+        void UpdateNpcAgentAppearance(AgentRecord const& record, Creature& creature) const;
         void InitializeNpcAgents();
         bool IsNpcAgent(AgentRecord const& record) const;
         void UpdateNpcAgent(AgentRecord& record, Creature& creature, uint64 nowMs);
