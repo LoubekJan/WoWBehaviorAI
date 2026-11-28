@@ -17,6 +17,18 @@ a napište `/say Ahoj, kdo jsi?`. Odpověď přijde jako whisper. Přímý pří
 hráčská zpráva do modelu neodesílá. Generátor karet v ateliéru má nezávislé
 zapnutí a jeho funkčnost sama o sobě neověřuje herní dialogy.
 
+AI bridge připravuje model pro NPC samostatným běžným požadavkem na pozadí.
+Studený start se může vejít do celkového limitu 180 sekund, i když běžné herní
+rozhodnutí nadále vyžaduje odpověď do 30 sekund. Dokud zahřívání neskončí,
+`/npc-agent` vrací 503 bez dalšího požadavku na model. Krátké herní timeouty
+tak nemohou opakovaně rušit jeho spouštění. Po modelovém timeoutu se příprava
+zopakuje; běží nejvýše jedna současně. Proces a ostatní herní služby zůstávají
+zdravé a stav přípravy je odděleně dostupný v `/health`.
+
+Příprava nemění připnutí modelů ani přidělování sdílených GPU. Při obsazených
+prostředcích musí počkat na plánovač modelového serveru. Hráčský tah stále
+vyprší po 60 sekundách; po delší přípravě modelu položte otázku znovu.
+
 ## Historický prázdný svět pro finální tvorbu mapy
 
 Tehdejší profil **`authoring-empty`** měl živě ověřených **0 mapových NPC
