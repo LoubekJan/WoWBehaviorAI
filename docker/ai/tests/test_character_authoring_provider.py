@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import unittest
 from unittest.mock import patch
@@ -62,6 +63,46 @@ class AuthoringProviderTests(unittest.IsolatedAsyncioTestCase):
                 await provider.complete('prompt', '{}', identity)
         self.assertEqual([r.method for r in calls], ['GET'] * 3)
         self.assertTrue(all(str(r.url) == 'http://private.invalid/api/v1/models' for r in calls))
+
+    async def test_full_card_schema_is_sent_in_exact_format_without_mutating_defaults(self):
+        calls = []
+        def handler(request):
+            calls.append(request)
+            if request.method == 'GET':
+                return httpx.Response(200, json=MODELS)
+            return httpx.Response(200, json={'choices': [{'message': {'content': '{}'}}]})
+        schema = {'type': 'object', 'properties': {'appearance_token': {'type': 'string', 'enum': ['look_current']}},
+                  'required': ['appearance_token'], 'additionalProperties': False}
+        original = copy.deepcopy(schema)
+        provider = CharacterAuthoringProvider(CONFIG, httpx.MockTransport(handler))
+        await provider.complete('prompt', '{"instruction":"author text"}', 'second', response_schema=schema)
+        payload = json.loads(calls[1].content)
+        self.assertEqual(payload['response_format'], {
+            'type': 'json_schema',
+            'json_schema': {'name': 'character_card', 'strict': True, 'schema': schema}})
+        self.assertEqual(payload['model'], 'second')
+        self.assertEqual(payload['max_tokens'], CONFIG.max_tokens)
+        self.assertEqual(payload['chat_template_kwargs'], {'enable_thinking': False})
+        self.assertEqual(payload['messages'], [{'role': 'system', 'content': 'prompt'},
+                                               {'role': 'user', 'content': '{"instruction":"author text"}'}])
+        self.assertEqual(calls[1].headers['authorization'], 'Bearer private-key')
+        self.assertLessEqual(len(calls[1].content), 262144)
+        self.assertEqual(schema, original)
+        self.assertEqual(CONFIG.model_name, 'first')
+        await provider.complete('legacy prompt', '{}', 'first')
+        self.assertEqual(json.loads(calls[3].content)['response_format'], {'type': 'json_object'})
+        self.assertEqual([request.method for request in calls], ['GET', 'POST', 'GET', 'POST'])
+
+    async def test_schema_bytes_are_included_in_request_budget_before_inference(self):
+        calls = []
+        def handler(request):
+            calls.append(request)
+            return httpx.Response(200, json=MODELS)
+        schema = {'type': 'string', 'enum': ['"' * 131072]}
+        provider = CharacterAuthoringProvider(CONFIG, httpx.MockTransport(handler))
+        with self.assertRaises(ModelProviderError):
+            await provider.complete('prompt', '{}', 'first', response_schema=schema)
+        self.assertEqual([request.method for request in calls], ['GET'])
 
     async def test_membership_is_rechecked_when_a_model_is_removed(self):
         available, calls = True, []

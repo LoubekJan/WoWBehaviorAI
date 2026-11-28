@@ -37,7 +37,7 @@ class Provider:
     def __init__(self):
         self.value = copy.deepcopy(PROPOSAL)
         self.models = [{'id': 'default', 'name': 'Výchozí'}, {'id': 'other', 'name': 'Druhý'}]
-        self.calls, self.discovery_calls = [], 0
+        self.calls, self.schemas, self.discovery_calls = [], [], 0
         self.delay = 0
 
     async def list_models(self):
@@ -46,8 +46,9 @@ class Provider:
             raise self.models
         return self.models
 
-    async def complete(self, prompt, context, model_id):
+    async def complete(self, prompt, context, model_id, *, response_schema=None):
         self.calls.append((prompt, json.loads(context), model_id))
+        self.schemas.append(copy.deepcopy(response_schema))
         if self.delay:
             await asyncio.sleep(self.delay)
         if isinstance(self.value, Exception):
@@ -98,6 +99,60 @@ class CompleteCharacterTests(unittest.TestCase):
         for value in cases:
             self.provider.value = value
             self.assertEqual(self.post().status_code, 502)
+
+    def test_complete_generation_constrains_all_required_fields_and_offered_tokens(self):
+        response = self.post()
+        self.assertEqual(response.status_code, 200, response.text)
+        schema = self.provider.schemas[-1]
+        self.assertIsInstance(schema, dict)
+        self.assertEqual(set(schema['properties']), set(PROPOSAL))
+        self.assertNotIn('model', schema['properties'])
+        self.assertEqual(schema['properties']['appearance_token']['enum'],
+                         [row['token'] for row in REQUEST['looks']])
+        gear_schema = schema['properties']['equipment_tokens']
+        self.assertEqual(gear_schema['items']['enum'], [row['token'] for row in REQUEST['equipment']])
+        self.assertEqual(gear_schema['maxItems'], 14)
+
+        def check_objects(node):
+            if isinstance(node, dict):
+                if node.get('type') == 'object':
+                    self.assertEqual(set(node.get('required', [])), set(node['properties']))
+                    self.assertIs(node.get('additionalProperties'), False)
+                for child in node.values():
+                    check_objects(child)
+            elif isinstance(node, list):
+                for child in node:
+                    check_objects(child)
+        check_objects(schema)
+        self.assertEqual(set(schema['$defs']['CardProfileProposal']['properties']), set(PROPOSAL['profile']))
+        self.assertEqual(set(schema['$defs']['CardAuthoring']['properties']), set(AUTHORING))
+        # The transport contract is separate from the authored/model context.
+        self.assertNotIn('response_schema', self.provider.calls[-1][1])
+
+    def test_frozen_appearance_schema_offers_only_current_tokens_and_count(self):
+        self.provider.value = {**PROPOSAL, 'appearance_token': 'look_current',
+                               'equipment_tokens': ['gear_old_chest']}
+        response = self.post({**REQUEST, 'generate_appearance': False})
+        self.assertEqual(response.status_code, 200, response.text)
+        schema = self.provider.schemas[-1]['properties']
+        self.assertEqual(schema['appearance_token']['enum'], ['look_current'])
+        self.assertEqual(schema['equipment_tokens']['items']['enum'], ['gear_old_chest'])
+        self.assertEqual(schema['equipment_tokens']['minItems'], 1)
+        self.assertEqual(schema['equipment_tokens']['maxItems'], 1)
+
+    def test_empty_equipment_schema_allows_only_empty_list_without_empty_enum(self):
+        self.provider.value = {**PROPOSAL, 'appearance_token': 'look_current', 'equipment_tokens': []}
+        for generate_appearance in (False, True):
+            data = {**REQUEST, 'generate_appearance': generate_appearance,
+                    'current_equipment': [], 'equipment': []}
+            with self.subTest(generate_appearance=generate_appearance):
+                response = self.post(data)
+                self.assertEqual(response.status_code, 200, response.text)
+                schema = self.provider.schemas[-1]['properties']['equipment_tokens']
+                self.assertEqual(schema['minItems'], 0)
+                self.assertEqual(schema['maxItems'], 0)
+                self.assertEqual(schema['items']['type'], 'string')
+                self.assertNotIn('enum', schema['items'])
 
     def test_generated_name_role_and_text_limits_are_enforced(self):
         for section, key, value in (('profile', 'name', ''), ('profile', 'name', 'a' * 33),

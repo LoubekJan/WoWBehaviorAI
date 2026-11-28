@@ -99,7 +99,8 @@ class CharacterAuthoringProvider:
         except (ValueError, TypeError, UnicodeError, RecursionError):
             raise ModelProviderUnavailable('model discovery response is invalid') from None
 
-    async def complete(self, prompt: str, context: str, model_id: str) -> str:
+    async def complete(self, prompt: str, context: str, model_id: str, *,
+                       response_schema: dict | None = None) -> str:
         try:
             valid_model_id(model_id)
         except (ValueError, UnicodeError):
@@ -108,14 +109,20 @@ class CharacterAuthoringProvider:
         if model_id not in {row['id'] for row in advertised}:
             raise ModelSelectionError('selected model is not advertised')
         selected = replace(self.config, model_name=model_id)
+        response_format = ({'type': 'json_schema', 'json_schema': {
+            'name': 'character_card', 'strict': True, 'schema': response_schema}}
+            if response_schema is not None else {'type': 'json_object'})
         # The shared one-shot client already bounds response reads and has no
         # retry. Bound the exact protocol envelope before handing it over.
         payload = {'model': model_id, 'max_tokens': selected.max_tokens,
                    'messages': [{'role': 'system', 'content': prompt},
                                 {'role': 'user', 'content': context}],
-                   'response_format': {'type': 'json_object'}}
+                   'response_format': response_format}
         if selected.enable_thinking is not None:
             payload['chat_template_kwargs'] = {'enable_thinking': selected.enable_thinking}
         if len(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > MAX_COMPLETION_REQUEST_BYTES:
             raise ModelProviderError('character authoring context is too large')
-        return await OpenAICompatibleTaskProvider(selected, transport=self.transport).complete(prompt, context)
+        provider = OpenAICompatibleTaskProvider(selected, transport=self.transport)
+        if response_schema is None:
+            return await provider.complete(prompt, context)
+        return await provider.complete(prompt, context, response_format=response_format)

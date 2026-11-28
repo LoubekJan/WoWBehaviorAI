@@ -268,6 +268,29 @@ class CardProposalResponse(CardProposal):
     model: str
 
 
+def card_response_schema(request: CardGenerationRequest) -> dict:
+    """Constrain generation itself to the complete card and offered choices.
+
+    JSON/schema/byte/slot validation still runs on the received response. The
+    schema never contains credentials or technical NPC identities.
+    """
+    schema = CardProposal.model_json_schema()
+    properties = schema['properties']
+    properties['appearance_token']['enum'] = ([look.token for look in request.looks]
+        if request.generate_appearance else [request.current_look])
+    gear = properties['equipment_tokens']
+    tokens = ([item.token for item in request.equipment]
+              if request.generate_appearance else request.current_equipment)
+    if tokens:
+        gear['items']['enum'] = list(tokens)
+    else:
+        # An empty enum is not a valid JSON Schema. An empty array is.
+        gear['minItems'] = gear['maxItems'] = 0
+    if not request.generate_appearance:
+        gear['minItems'] = gear['maxItems'] = len(request.current_equipment)
+    return schema
+
+
 def _log_card_failure(phase: str, error: Exception):
     """Log protocol diagnostics, never exception prose, prompts or field values.
 
@@ -422,7 +445,8 @@ async def generate_full_character(raw_request: Request,
     async with authoring_slot:
         phase = 'provider'
         try:
-            content = await asyncio.wait_for(provider.complete(CARD_PROMPT, context, request.model),
+            content = await asyncio.wait_for(provider.complete(CARD_PROMPT, context, request.model,
+                                                               response_schema=card_response_schema(request)),
                                              timeout=config.timeout_ms / 1000)
             phase = 'output-size'
             if not isinstance(content, str) or len(content.encode('utf-8')) > MAX_CARD_RESPONSE_BYTES:
