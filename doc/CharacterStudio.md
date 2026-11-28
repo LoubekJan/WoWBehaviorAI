@@ -27,6 +27,11 @@ pohlaví. Pro výbavu se z úplného katalogu vyberou kandidáti podle zadání,
 povolání, frakce nebo výslovného ID; již oblečené položky jsou vždy zachované
 mezi možnostmi. Model vybírá jen nabídnuté volby. Skutečné parametry a
 `display_id` doplní server z katalogu a před převzetím je znovu ověří.
+Celá karta se generuje podle JSON schématu s povinnými vnořenými poli a
+nabídnutými tokeny vzhledu a výbavy. Poskytovatel musí podporovat
+`response_format: json_schema`; tento formát podporuje také místní
+[llama.cpp server](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md).
+Neplatný výstup se odmítne; obsah karty se neopravuje domýšlením chybějících údajů.
 Změna postavy, modelu či zadání zneplatní opožděný návrh. Generování může
 včetně přípravy vybraného modelu trvat několik minut.
 

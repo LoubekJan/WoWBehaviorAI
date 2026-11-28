@@ -186,7 +186,8 @@ class OpenAICompatibleTaskProvider:
         except ValidationError as exc:
             raise ModelProviderMalformedContent("model output failed draft schema validation") from exc
 
-    async def complete(self, system_prompt: str, context: str) -> str:
+    async def complete(self, system_prompt: str, context: str, *,
+                       response_format: Optional[dict] = None) -> str:
         payload = {
             "model": self._config.model_name,
             "max_tokens": self._config.max_tokens,
@@ -194,7 +195,7 @@ class OpenAICompatibleTaskProvider:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": context},
             ],
-            "response_format": {"type": "json_object"},
+            "response_format": response_format if response_format is not None else {"type": "json_object"},
         }
 
         # Only added when explicitly configured (see enable_thinking's own

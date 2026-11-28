@@ -379,6 +379,21 @@ class OpenAICompatibleTaskProviderTests(unittest.IsolatedAsyncioTestCase):
         result = await provider.generate(_valid_task_request())
         self.assertEqual(result.objective, QuestObjectiveType.KILL_CREATURE)
 
+    async def test_response_format_override_is_per_call_and_legacy_generation_stays_json_object(self):
+        payloads = []
+        def handler(request):
+            payloads.append(json.loads(request.content))
+            draft_json = json.dumps(_valid_draft().model_dump(mode="json"))
+            return httpx.Response(200, json={"choices": [{"message": {"content": draft_json}}]})
+        provider = self._provider(handler)
+        response_format = {"type": "json_schema", "json_schema": {
+            "name": "character_card", "strict": True,
+            "schema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}}
+        await provider.complete("prompt", "{}", response_format=response_format)
+        await provider.generate(_valid_task_request())
+        self.assertEqual(payloads[0]["response_format"], response_format)
+        self.assertEqual(payloads[1]["response_format"], {"type": "json_object"})
+
     async def test_no_authorization_header_when_api_key_is_empty(self):
         captured = {}
 
