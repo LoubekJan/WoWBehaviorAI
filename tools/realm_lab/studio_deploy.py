@@ -207,6 +207,7 @@ class DockerBackend:
     def __init__(self, root):
         self.root = root
         self.compose = ['docker', 'compose', '--env-file', '.env', '-f', 'compose.yml']
+        self.npc_agents_enabled = False
 
     def run(self, arguments, *, timeout=180, maximum=MAX_PRIVATE_BYTES):
         # stdout/stderr never become log messages or exception text.
@@ -252,7 +253,10 @@ class DockerBackend:
         self.tool('capabilities')
 
     def preflight(self):
-        self.tool('preflight')
+        flags = strict_json(self.tool('preflight'))
+        require(isinstance(flags, dict) and set(flags) == {'npc_agents_enabled'} and
+                type(flags['npc_agents_enabled']) is bool, 'Character deployment runtime flags invalid')
+        self.npc_agents_enabled = flags['npc_agents_enabled']
 
     def snapshot(self, identity):
         return strict_json(self.tool('snapshot', '--job-id', identity))
@@ -436,6 +440,12 @@ class Worker:
             # Validation/database checks can take time; the approval must
             # still be fresh immediately before stopping a healthy world.
             validate_job(job, identity)
+            if getattr(self.backend, 'npc_agents_enabled', False):
+                try:
+                    from .manage import authored_npc_profile_capacity
+                except ImportError:
+                    from manage import authored_npc_profile_capacity
+                authored_npc_profile_capacity(self.overrides / 'npc_agents', job['card']['spawn_id'])
             old_files = {}
             for folder in FOLDERS:
                 safe_dir(self.overrides / folder, create=True, public=True)
@@ -522,7 +532,7 @@ class Worker:
 def internal(args):
     from . import character_templates as templates, manage
     settings = manage.Settings.load(os.environ)
-    require(settings.realm_id == 2 and settings.ai_profile == 'living-v12' and not settings.npc_agents_enabled,
+    require(settings.realm_id == 2 and settings.ai_profile == 'living-v12',
             'Character deployment requires the reviewed living-v12 realm')
     markers = (b'AIWorld.CharacterOverridesDirectory', b'AIWorld.CharacterAppearanceReceiptFile')
     found, tail = set(), b''
@@ -537,6 +547,7 @@ def internal(args):
         return
     if args.action == 'preflight':
         manage.residents_preflight(Path('/runtime/data'), settings)
+        print(json.dumps({'npc_agents_enabled': settings.npc_agents_enabled}))
         return
     require(args.job_id and UUID.fullmatch(args.job_id))
     directory = ROOT / QUEUE / 'jobs' / args.job_id

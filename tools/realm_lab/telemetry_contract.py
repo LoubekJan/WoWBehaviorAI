@@ -89,8 +89,9 @@ def _caravan_supply(actor, identity, villages, depots, pairs):
 
 
 def validate_snapshot(state: dict, profile: str, wildlife_enabled: bool = True, *,
-                      legacy_ordinary_full: bool = False) -> dict[str, int]:
+                      legacy_ordinary_full: bool = False, expected_llm_spawn_ids=frozenset()) -> dict[str, int]:
     require = settlement.require
+    require(not expected_llm_spawn_ids or profile == "living-v12", "Authored NPC telemetry scope requires living-v12")
     if profile in ("residents-v10", "residents-v11", "living-v11", "living-v12"):
         try:
             from . import living_v12, living_v11, residents_population, residents_v11
@@ -99,6 +100,8 @@ def validate_snapshot(state: dict, profile: str, wildlife_enabled: bool = True, 
         require(not legacy_ordinary_full, "Historical simulation validation cannot be applied to native residents")
         module = {"residents-v10": residents_population, "residents-v11": residents_v11, "living-v11": living_v11, "living-v12": living_v12}[profile]
         require(profile not in ("living-v11", "living-v12") or wildlife_enabled, "Living residents must be enabled for deployment certification")
+        if profile == "living-v12":
+            return module.validate_telemetry(state, module.Population.load(), expected_llm_spawn_ids=expected_llm_spawn_ids)
         return module.validate_telemetry(state, module.Population.load())
     require(profile in (settlement.PROFILE, wildlife.PROFILE, supply.PROFILE, consumers.PROFILE, raids.PROFILE, fields.PROFILE, defias.PROFILE, full.PROFILE), "Unknown authored-world telemetry profile")
     require(isinstance(state, dict) and state.get("stale") is False and state.get("version") == 4,
@@ -337,14 +340,26 @@ def validate_snapshot(state: dict, profile: str, wildlife_enabled: bool = True, 
     return {"total": 100, "managed": len(active), "native": 100 - len(active), "live_roles": live_roles}
 
 
-def wait_for_snapshots(url: str, profile: str, wildlife_enabled: bool = True) -> dict[str, int]:
+def expected_authored_llm_spawns(settings):
+    """Read the private installed scope only after explicit live-world opt-in."""
+    if settings.ai_profile != "living-v12" or not settings.npc_agents_enabled:
+        return frozenset()
+    try:
+        from .manage import authored_npc_profile_capacity, installed_character_directory
+    except ImportError:
+        from manage import authored_npc_profile_capacity, installed_character_directory
+    return authored_npc_profile_capacity(installed_character_directory() / "npc_agents")
+
+
+def wait_for_snapshots(url: str, profile: str, wildlife_enabled: bool = True, *,
+                       expected_llm_spawn_ids=frozenset()) -> dict[str, int]:
     previous = None
     last = "no advancing valid snapshot"
     for attempt in range(60):
         try:
             with urllib.request.urlopen(url, timeout=5) as response:
                 state = json.load(response)
-            counts = validate_snapshot(state, profile, wildlife_enabled)
+            counts = validate_snapshot(state, profile, wildlife_enabled, expected_llm_spawn_ids=expected_llm_spawn_ids)
             captured = state["captured_at_ms"]
             if previous is not None and captured > previous:
                 return counts
@@ -364,6 +379,7 @@ if __name__ == "__main__":
             from manage import Settings
         settings = Settings.load(os.environ)
         print(json.dumps(wait_for_snapshots("http://world-viewer:8000/api/state", settings.ai_profile,
-                                           settings.wildlife_enabled)))
+                                           settings.wildlife_enabled,
+                                           expected_llm_spawn_ids=expected_authored_llm_spawns(settings))))
     except (settlement.ProfileError, ValueError) as error:
         raise SystemExit(str(error))

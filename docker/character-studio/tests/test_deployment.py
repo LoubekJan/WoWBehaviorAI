@@ -45,18 +45,21 @@ class CharacterDeploymentTests(unittest.TestCase):
         self.catalog_path = self.root / 'catalog.json'
         self.catalog_path.write_bytes(canonical(self.catalog))
         self.write_capabilities()
-        self.app = create_app(data_dir=self.root / 'drafts', catalog_path=self.catalog_path,
-                              source_dir=self.sources, appearance_dir=self.appearances,
-                              model_data_dir=self.root / 'models', ai_url='', password='',
-                              target_registry=living_targets(), deployment_enabled=True,
-                              deployment_request_dir=self.requests, deployment_status_dir=self.status,
-                              overrides_dir=self.overrides)
+        self.app = self.make_app(npc_agents_enabled=False)
         self.client = TestClient(self.app)
         self.headers = {'X-CSRF-Token': self.client.get('/api/session').json()['csrf_token']}
 
     def tearDown(self):
         self.client.close()
         self.temp.cleanup()
+
+    def make_app(self, **options):
+        return create_app(data_dir=self.root / 'drafts', catalog_path=self.catalog_path,
+                          source_dir=self.sources, appearance_dir=self.appearances,
+                          model_data_dir=self.root / 'models', ai_url='', password='',
+                          target_registry=living_targets(), deployment_enabled=True,
+                          deployment_request_dir=self.requests, deployment_status_dir=self.status,
+                          overrides_dir=self.overrides, **options)
 
     def write_capabilities(self, **changes):
         value = dict(schema_version=1, available=True, profile='living-v12',
@@ -123,6 +126,26 @@ class CharacterDeploymentTests(unittest.TestCase):
         self.assertIn('.', preview['confirmation'])
         self.no_requests()
         self.assertEqual(self.client.get(f"/api/characters/{saved['id']}").json(), saved)
+
+    def test_preview_reports_configured_llm_flag_without_testing_inference(self):
+        saved = self.create()
+        for configured, expected in (('', False), ('0', False), ('1', True), ('true', False)):
+            with self.subTest(configured=configured), patch.dict('os.environ', {'LAB_NPC_AGENTS_ENABLED': configured}):
+                with TestClient(self.make_app()) as client:
+                    headers = {'X-CSRF-Token': client.get('/api/session').json()['csrf_token']}
+                    with patch('app.main.httpx.AsyncClient', side_effect=AssertionError('Preview must not probe an LLM')):
+                        response = client.post(f"/api/characters/{saved['id']}/deployment-preview",
+                                               json={'revision': saved['revision']}, headers=headers)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertIs(response.json()['llm_enabled'], expected)
+                    self.no_requests()
+                    self.assertEqual(client.get(f"/api/characters/{saved['id']}").json(), saved)
+
+    def test_explicit_llm_configuration_overrides_environment(self):
+        with patch.dict('os.environ', {'LAB_NPC_AGENTS_ENABLED': '1'}):
+            self.assertFalse(self.make_app(npc_agents_enabled=False).state.npc_agents_enabled)
+        with patch.dict('os.environ', {'LAB_NPC_AGENTS_ENABLED': '0'}):
+            self.assertTrue(self.make_app(npc_agents_enabled=True).state.npc_agents_enabled)
 
     def test_confirmation_enqueues_native_identity_full_manual_gear_and_checksum_once(self):
         saved = self.create()

@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import hashlib
 import math
 from pathlib import Path
+import re
+import unicodedata
 
 try:
     from . import residents_v11 as native, settlement_population as settlement, single_return as base
@@ -331,31 +333,63 @@ def bootstrap_sql(population):
     return "\n".join([*statements,"COMMIT;\n"])
 
 
-def validate_telemetry(state, population):
+def _validate_llm_telemetry(value):
+    fields = {"name", "status", "last_action_result", "active_action", "request_id", "next_think_ms",
+              "dialogue_count", "memory_records", "memory_recalled", "last_speech"}
+    require(isinstance(value, dict) and set(value) == fields, "Authored NPC LLM runtime telemetry is unavailable")
+    def text(item, maximum_bytes, maximum_chars, *, empty=False):
+        return (isinstance(item, str) and len(item) <= maximum_chars and len(item.encode("utf-8")) <= maximum_bytes
+                and ((empty and item == "") or bool(item.strip())) and
+                all(not unicodedata.category(c).startswith("C") and c != "|" for c in item))
+    require(text(value["name"], 80, 32) and
+            value["status"] in ("READY", "THINKING", "WAITING_MODEL_SLOT", "ACTIVE", "STALE_REPLY", "MODEL_UNAVAILABLE", "DEAD", "UNLOADED") and
+            value["active_action"] in ("NONE", "MOVE_TO", "EAT", "REST", "FLEE", "WAIT") and
+            text(value["last_action_result"], 256, 128) and text(value["last_speech"], 768, 256, empty=True) and
+            isinstance(value["request_id"], str) and re.fullmatch(r"0|[1-9][0-9]{0,19}", value["request_id"]) and
+            int(value["request_id"]) <= 2**64-1 and type(value["next_think_ms"]) is int and
+            0 <= value["next_think_ms"] <= 2**64-1 and
+            all(type(value[key]) is int and 0 <= value[key] <= maximum for key, maximum in
+                (("dialogue_count", 12), ("memory_records", 96), ("memory_recalled", 6))),
+            "Authored NPC LLM runtime telemetry has invalid fields")
+
+
+def validate_telemetry(state, population, *, expected_llm_spawn_ids=frozenset()):
+    # This allowlist comes from trusted installed files/configuration, never
+    # from a snapshot asking to exempt itself from deterministic-role checks.
+    require(isinstance(expected_llm_spawn_ids, (set, frozenset, tuple, list)) and
+            all(type(identity) is int for identity in expected_llm_spawn_ids), "Invalid authored NPC telemetry scope")
+    expected_llm_spawn_ids = frozenset(expected_llm_spawn_ids)
+    require(len(expected_llm_spawn_ids) <= 16 and expected_llm_spawn_ids <= SPAWN_IDS and
+            (not expected_llm_spawn_ids or population.profile == "living-v12"), "Authored NPC telemetry scope is not reviewed")
     require(isinstance(state,dict) and state.get("version")==4 and state.get("stale") is False and
             type(state.get("captured_at_ms")) is int and state["captured_at_ms"] > 0, "Living v11 telemetry is stale")
     rows=state.get("agents")
     require(isinstance(rows,list) and len(rows)==45 and all(isinstance(r,dict) for r in rows) and
             {r.get("spawn_id") for r in rows}==SPAWN_IDS, "Living telemetry must contain the exact 45 authored residents")
     actors={a.spawn_id:a for a in population.actors}
-    live_roles=0
+    live_roles,live_llm_agents=0,0
     for row in rows:
         actor=actors[row["spawn_id"]]
         position,home=row.get("position"),row.get("home")
         role=row.get("living_role")
         needs=row.get("needs")
         require(row.get("native_creature") is False and row.get("control_mode")=="AI_WORLD_CONTROLLED" and
-                row.get("agent_id")==actor.spawn_id and row.get("world_faction")==world_faction(actor.spawn_id) and
+                row.get("agent_id")==actor.spawn_id and type(row.get("world_faction")) is int and row.get("world_faction")==world_faction(actor.spawn_id) and
                 row.get("entry")==actor.entry and row.get("template_entry")==native.expected_entry(actor.spawn_id) and
                 row.get("type")==("COMBATANT" if actor.spawn_id in DEFIAS_IDS else "CIVILIAN") and
                 isinstance(needs,dict) and all(type(needs.get(k)) in (int,float) and
                     math.isfinite(needs[k]) and 0<=needs[k]<=1 for k in ("hunger","fatigue")) and
-                isinstance(row.get("economy"),dict) and row.get("llm_agent") is None and
+                isinstance(row.get("economy"),dict) and
                 isinstance(position,dict) and position.get("map_id")==725 and
                 all(type(position.get(k)) in (int,float) and math.isfinite(position[k]) for k in ("x","y","z")) and
                 isinstance(home,dict) and home.get("map_id")==725 and
                 all(base.near(home.get(k),getattr(actor,k)) for k in ("x","y","z")),
                 "Living actor lost its controlled identity, native template, needs, role or immutable home")
+        authored = actor.spawn_id in expected_llm_spawn_ids
+        llm = row.get("llm_agent")
+        require(authored or llm is None, "An unauthored resident acquired LLM control")
+        if llm is not None:
+            _validate_llm_telemetry(llm)
         if row.get("alive") is True and position.get("source")=="live":
             require(isinstance(role,dict) and role.get("enabled") is True and
                     role.get("extensions_enabled") is True and role.get("role")==
@@ -363,6 +397,10 @@ def validate_telemetry(state, population):
                     type(role.get("lifetime_ms")) is int and role["lifetime_ms"]>0 and
                     isinstance(row.get("runtime_guid"),str) and 0<len(row["runtime_guid"])<=80,
                     "Live resident role or incarnation is unavailable or misclassified")
+            if authored:
+                _validate_llm_telemetry(llm)
+                live_llm_agents += 1
+                continue
             supplied=row.get("supply")
             expected_role={"farmer":"FARMER","village_consumer":"CONSUMER","city_consumer":"CONSUMER",
                            "city_carrier":"RESIDENT_CARRIER","raider":"RAIDER"}[capability(actor.spawn_id)]
@@ -385,4 +423,7 @@ def validate_telemetry(state, population):
             else:
                 require(raid is None,"A peaceful resident acquired a raid capability")
             live_roles+=1
-    return dict(total=45,managed=45,native=0,live_roles=live_roles,defias=10)
+    result = dict(total=45,managed=45,native=0,live_roles=live_roles,defias=10)
+    if expected_llm_spawn_ids:
+        result.update(llm_agents=len(expected_llm_spawn_ids),live_llm_agents=live_llm_agents)
+    return result

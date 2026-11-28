@@ -47,7 +47,8 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
                project_root: Path | None = None, population_profile: str | None = None,
                target_registry: TargetRegistry | None = None,
                deployment_request_dir: Path | None = None, deployment_status_dir: Path | None = None,
-               deployment_enabled: bool | None = None, overrides_dir: Path | None = None) -> FastAPI:
+               deployment_enabled: bool | None = None, overrides_dir: Path | None = None,
+               npc_agents_enabled: bool | None = None) -> FastAPI:
     app = FastAPI(title="AI World Character Studio", version="1.0.0")
     # Compose explicitly supplies /data. A host-side import/test must not try
     # to create a privileged filesystem-root directory on Linux CI runners.
@@ -63,6 +64,9 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
     app.state.password = password if password is not None else os.getenv("CHARACTER_STUDIO_PASSWORD", "")
     app.state.project_root = project_root or Path(os.getenv("CHARACTER_STUDIO_PROJECT_DIR", str(development_root)))
     app.state.population_profile = population_profile if population_profile is not None else os.getenv("LAB_AI_PROFILE", "")
+    # Report configured control only. Previewing a saved card must not issue an
+    # inference request or claim that the model is healthy.
+    app.state.npc_agents_enabled = npc_agents_enabled if npc_agents_enabled is not None else os.getenv("LAB_NPC_AGENTS_ENABLED", "0") == "1"
     app.state.target_registry = target_registry
     app.state.csrf_secret = secrets.token_bytes(32)
     app.state.overrides_dir = overrides_dir or (Path(os.environ['CHARACTER_STUDIO_OVERRIDES_DIR'])
@@ -444,7 +448,7 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
                 'draft_sha256': digest, 'confirmation': confirmation, 'profile': targets().profile,
                 'spawn_id': str(profile['spawn_id']), 'map_id': profile['map_id'], 'name': profile['name'],
                 'title': template['title'], 'appearance': sidecar['appearance'], 'replaces_name': replaces_name,
-                'requires_restart': True, 'llm_enabled': False,
+                'requires_restart': True, 'llm_enabled': app.state.npc_agents_enabled,
                 'expires_at': datetime.fromtimestamp(proof['expires'], timezone.utc).isoformat()}
 
     @app.post('/api/characters/{character_id}/deploy', status_code=202)

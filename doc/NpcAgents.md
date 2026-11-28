@@ -1,8 +1,25 @@
 # NPC řízená jazykovým modelem
 
-## Prázdný svět pro finální tvorbu mapy
+## Současný living-v12: postavy nasazené z ateliéru
 
-Aktivní profil **`authoring-empty`** má živě ověřených **0 mapových NPC
+V `living-v12` lze použít stávající LLM controller bez změny osídlení. Nastavte
+`LAB_NPC_AGENTS_ENABLED=1` a `AI_NPC_MODEL_ENABLED=1`; při backend timeoutu
+30000 ms použijte `LAB_NPC_AGENTS_TIMEOUT_MS=35000`. Konfigurace pro tento
+profil čte výhradně `/runtime/characters/npc_agents`, tedy skutečně nasazené
+karty z ateliéru. Základních 45 autorských karet v `data/npc_agents` se tím
+automaticky nestává LLM agenty. Nejvýše 16 nasazených postav přebírá plné
+LLM řízení pohybu, nabídnutých činností, řeči a gest; ostatní zůstávají pod
+současnými rolemi AI World. Vypnutí wildlife pozastaví i toto řízení.
+
+Vyberte živé nasazené NPC, přibližte se do 25 yardů s přímou viditelností
+a napište `/say Ahoj, kdo jsi?`. Odpověď přijde jako whisper. Přímý příkaz
+`/w JménoNPC` není vstupem tohoto controlleru. Bez zapnutého controlleru se
+hráčská zpráva do modelu neodesílá. Generátor karet v ateliéru má nezávislé
+zapnutí a jeho funkčnost sama o sobě neověřuje herní dialogy.
+
+## Historický prázdný svět pro finální tvorbu mapy
+
+Tehdejší profil **`authoring-empty`** měl živě ověřených **0 mapových NPC
 na mapě 725 a 0 LLM controllerů**. Po chráněné záloze byly odstraněny
 aktivní i maskované testovací spawny, jejich AI stav, vlastní šablony,
 karty, vzhledy a všechny tři charakterové návrhy. Zachovány jsou realm 2,
