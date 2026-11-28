@@ -6,8 +6,10 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import unittest
+from urllib.parse import parse_qs, urlsplit
 import zipfile
 
 import httpx
@@ -147,6 +149,39 @@ class CharacterStudioTests(unittest.TestCase):
         self.assertIn("HttpOnly", response.headers["set-cookie"])
         self.assertIn("SameSite=strict", response.headers["set-cookie"])
         self.assertEqual(response.headers["cache-control"], "no-store")
+
+    def test_editor_assets_revalidate_and_versioned_imports_avoid_stale_wardrobe_ui(self):
+        page = self.client.get("/")
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.headers["cache-control"], "no-cache")
+        refs = re.findall(r'(?:href|src)="(/static/studio\.(?:css|js)[^"]*)"', page.text)
+        assets = {urlsplit(ref).path: ref for ref in refs}
+        self.assertEqual(set(assets), {"/static/studio.css", "/static/studio.js"})
+        versions = []
+        for ref in assets.values():
+            version = parse_qs(urlsplit(ref).query).get("v", [])
+            self.assertEqual(len(version), 1, ref)
+            self.assertRegex(version[0], r"^[A-Za-z0-9_.-]+$")
+            versions.append(version[0])
+            response = self.client.get(ref)
+            self.assertEqual(response.status_code, 200, ref)
+            self.assertEqual(response.headers["cache-control"], "no-cache", ref)
+
+        script = self.client.get(assets["/static/studio.js"])
+        preview_import = re.search(r"import\s*\(\s*['\"](/static/model-preview\.js\?[^'\"]+)['\"]\s*\)", script.text)
+        self.assertIsNotNone(preview_import, "The dynamically loaded preview must also bypass the old release URL")
+        preview_ref = preview_import.group(1)
+        preview_version = parse_qs(urlsplit(preview_ref).query).get("v", [])
+        self.assertEqual(preview_version, [versions[0]])
+        self.assertEqual(len(set(versions)), 1)
+        preview = self.client.get(preview_ref)
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview.headers["cache-control"], "no-cache")
+        for route in ("/api/session", "/api/catalog", "/api/characters"):
+            with self.subTest(route=route):
+                response = self.client.get(route)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["cache-control"], "no-store")
 
     def test_optional_basic_auth_covers_drafts_and_assets_but_health_stays_usable(self):
         with TestClient(self.new_app(password="žluťoučké")) as client:
