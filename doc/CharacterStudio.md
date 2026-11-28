@@ -84,8 +84,16 @@ podporovaného profilu podle [provozního návodu](../README_DEV.md).
 
 - Deset původních hratelných ras, obě pohlaví, kůži, obličej, účes, barvu vlasů
   a vousy nebo doplňky. Dostupné kombinace odpovídají skutečným lokálním DBC.
-- Oblečení a zbraně ze 166 ověřených položek ve 14 pozicích. Výchozí katalog
-  obsahuje také vybavení startovních postav, nikoli celou databázi předmětů.
+- Všech 27 394 předmětů z místního klienta použitelných pro vzhled postavy ve
+  14 pozicích: 29 625 kombinací předmět/pozice a 17 972 odlišných vzhledů.
+  Katalog ověřuje `Item.dbc` i `ItemDisplayInfo.dbc`, zachovává také startovní,
+  testovací a odlišné předměty sdílející stejný vzhled. Předměty bez vizuální
+  pozice, například spotřební zboží nebo prsteny, do tohoto výběru nepatří.
+  Názvy se doplňují z ověřeného čteného výpisu `world.item_template`; není-li
+  název v databázi, předmět je stále dostupný pod číslem.
+  Hledání prochází celý katalog podle názvu, ID předmětu nebo ID vzhledu.
+  Nabídka každé pozice začíná 120 shodami a tlačítkem pro další; již oblečený
+  předmět zůstává vybraný a viditelný i mimo aktuální filtr nebo stránku.
 - Jméno, povolání, frakci, domov, hodnoty, cíle, slabosti, vztahy a minulost.
   V profilu `full-v8` se jméno používá i nad postavou a povolání jako podtitul
   její samostatné herní šablony. Frakce, domov a ostatní autorské podklady
@@ -290,8 +298,20 @@ fungují i bez náhledových dat; rozhraní chybějící náhled výslovně ozna
 Obnovení katalogu vlastního klienta:
 
 ```powershell
-python tools/realm_lab/character_appearance.py --help
+python tools/realm_lab/character_appearance.py --dbc-directory C:/WoWModding/Client-Lab/dbc --output data/character_studio/catalog.json --names-json runtime/item-names.json
+python tools/character_studio/build_preview_assets.py --client C:/WoWModding/Client-Lab --output runtime/lab/character-models --catalog data/character_studio/catalog.json --equipment-only
 ```
+
+`--names-json` je volitelný čtený výpis `{ "item_id": "název" }` z herní
+databáze. Bez něj se úplný katalog vytvoří s číselnými názvy. Přepínač
+`--equipment-only` rozšíří podklady oděvů při zachování již vytvořených modelů
+všech ras; pro první instalaci jej vynechte. Aktualizujte společně katalog a
+podklady náhledu. Revize náhledu zahrnuje metadata výbavy i obsah souborů.
+Generované textury a modely zůstávají v soukromém runtime adresáři.
+
+Studio načítá katalog do 32 MiB a indexuje výbavu jednou; změněný nebo
+odstraněný soubor znovu ověřuje před uložením či exportem. Rozšíření výbavy
+nemění možnosti instalace vzhledu jednotlivých populačních profilů popsané výše.
 
 ## Docker a přístup
 

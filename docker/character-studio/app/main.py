@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
+from .catalog import CatalogStore
 from .models import (Appearance, Authoring, Card, DraftInput, DraftUpdate, GenerationInput, TargetIdentity, default_appearance,
                      import_profile, native_profile, native_template, plain, strict_json, validate_appearance)
 from .storage import DraftStore, StoreError
@@ -46,6 +47,7 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
     development_data = str(development_root / "runtime" / "character-studio")
     app.state.store = DraftStore(data_dir or Path(os.getenv("CHARACTER_STUDIO_DATA_DIR", development_data)))
     app.state.catalog_path = catalog_path or Path(os.getenv("CHARACTER_STUDIO_CATALOG", "/catalog/catalog.json"))
+    app.state.catalog_store = CatalogStore(app.state.catalog_path)
     app.state.source_dir = source_dir or Path(os.getenv("CHARACTER_STUDIO_SOURCE_DIR", "/source-profiles"))
     app.state.appearance_dir = appearance_dir or Path(os.getenv("CHARACTER_STUDIO_APPEARANCE_DIR", "/source-appearances"))
     app.state.ai_url = ai_url if ai_url is not None else os.getenv("CHARACTER_STUDIO_AI_URL", "http://ai-server:8000")
@@ -68,21 +70,22 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
         # mount changing during a deployment must not authorize stale targets.
         return app.state.target_registry or TargetRegistry.load(app.state.project_root, app.state.population_profile)
 
-    def load_catalog():
+    def catalog_snapshot():
         try:
-            path = app.state.catalog_path
-            if path.stat().st_size > 4 * 1024 * 1024:
-                raise ValueError("catalog size")
-            catalog = strict_json(path.read_bytes())
-            if not isinstance(catalog, dict) or catalog.get("schema_version") != 1 or not catalog.get("races"):
-                raise ValueError("catalog schema")
-            return catalog
-        except (OSError, ValueError, UnicodeError, RecursionError):
+            return app.state.catalog_store.load()
+        except (OSError, ValueError, TypeError, AttributeError, UnicodeError, RecursionError):
             raise HTTPException(503, "Ověřený katalog vzhledů není dostupný.") from None
+
+    def load_catalog():
+        return catalog_snapshot().data
+
+    def check_appearance(appearance):
+        snapshot = catalog_snapshot()
+        validate_appearance(appearance, snapshot.data, equipment_keys=snapshot.equipment_keys)
 
     def check_draft(draft):
         try:
-            validate_appearance(draft.appearance, load_catalog())
+            check_appearance(draft.appearance)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 
@@ -146,7 +149,7 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
         try:
             card = Card.model_validate(doc["card"])
             appearance = Appearance.model_validate(doc["appearance"])
-            validate_appearance(appearance, load_catalog())
+            check_appearance(appearance)
             profile = native_profile(card)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
@@ -196,7 +199,8 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
 
     @app.get("/api/catalog")
     async def catalog():
-        result = load_catalog()
+        snapshot = catalog_snapshot()
+        result = snapshot.data
         seeds = []
         try:
             paths = sorted(app.state.source_dir.glob("*.json"))[:128]
@@ -218,7 +222,7 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
                                 and type(sidecar["spawn_id"]) is int and sidecar["spawn_id"] == int(card.spawn_id)
                                 and type(sidecar["map_id"]) is int and sidecar["map_id"] == card.map_id):
                             candidate = Appearance.model_validate(sidecar["appearance"])
-                            validate_appearance(candidate, result)
+                            validate_appearance(candidate, result, equipment_keys=snapshot.equipment_keys)
                             appearance = candidate
                             origin = "source"
                 except (OSError, ValueError, UnicodeError, RecursionError):

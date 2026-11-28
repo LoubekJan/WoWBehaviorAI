@@ -20,6 +20,16 @@ let toastTimer;
 let generationDocumentId;
 let selectionVersion = 0;
 let generationVersion = 0;
+const equipmentPageSize = 120;
+const equipmentNumbers = new Intl.NumberFormat('cs');
+let equipmentBySlot = new Map();
+let equipmentById = new Map();
+let equipmentMatches = new Map();
+let equipmentPages = new Map();
+let equipmentQuery = null;
+let equipmentTotal = 0;
+let equipmentRenderVersion = 0;
+let equipmentSearchTimer;
 
 function el(tag, text, className) {
   const node = document.createElement(tag);
@@ -145,32 +155,107 @@ function renderAppearance() {
   }
 }
 
-function renderEquipment() {
-  const query = $('#equipment-search').value.trim().toLocaleLowerCase('cs');
-  $('#equipment-controls').replaceChildren(...catalog.equipment_slots.map(slot => {
-    const id = slotId(slot);
-    const label = el('label', slotName(slot), 'field');
-    const select = el('select');
-    select.setAttribute('aria-label', slotName(slot));
-    const empty = el('option', 'Bez výbavy');
-    empty.value = '';
-    select.append(empty);
-    const selected = current.appearance.equipment.find(item => item.slot === id);
-    for (const item of catalog.equipment.filter(item => item.slot === id && (!query || item.item_id === selected?.item_id || `${item.label} ${item.item_id}`.toLocaleLowerCase('cs').includes(query)))) {
-      const option = el('option', `${item.label} · ${item.item_id}`);
-      option.value = String(item.item_id);
-      option.selected = item.item_id === selected?.item_id;
-      select.append(option);
-    }
-    select.addEventListener('change', () => {
-      current.appearance.equipment = current.appearance.equipment.filter(item => item.slot !== id);
-      const selected = catalog.equipment.find(item => item.slot === id && String(item.item_id) === select.value);
-      if (selected) current.appearance.equipment.push({slot: id, item_id: selected.item_id, display_id: selected.display_id});
-      changed();
+function indexEquipment() {
+  equipmentBySlot = new Map(catalog.equipment_slots.map(slot => [slotId(slot), []]));
+  equipmentById = new Map();
+  const identities = new Set();
+  for (const item of catalog.equipment) {
+    const rows = equipmentBySlot.get(item.slot);
+    if (!rows) continue;
+    rows.push({item, search: `${item.label} ${item.item_id} ${item.display_id}`.toLocaleLowerCase('cs')});
+    equipmentById.set(`${item.slot}:${item.item_id}`, item);
+    identities.add(item.item_id);
+  }
+  equipmentTotal = identities.size;
+  equipmentQuery = null;
+  equipmentMatches.clear();
+  equipmentPages.clear();
+}
+
+function renderEquipmentSlot(slot, box, owner, version) {
+  const id = slotId(slot);
+  const matches = equipmentMatches.get(id) || [];
+  const visibleCount = Math.min(matches.length, (equipmentPages.get(id) || 1) * equipmentPageSize);
+  const visible = matches.slice(0, visibleCount).map(row => row.item);
+  const selected = current.appearance.equipment.find(item => item.slot === id);
+  const selectedOutsidePage = selected && !visible.some(item => item.item_id === selected.item_id);
+  const pinned = selectedOutsidePage ? equipmentById.get(`${id}:${selected.item_id}`) || selected : null;
+  const validOwner = () => owner === selectionVersion && version === equipmentRenderVersion && box.isConnected;
+  const label = el('label', slotName(slot), 'field');
+  const select = el('select');
+  select.id = `equipment-${id}`;
+  select.setAttribute('aria-label', slotName(slot));
+  select.setAttribute('aria-describedby', `equipment-count-${id}`);
+  label.htmlFor = select.id;
+  const empty = el('option', 'Bez výbavy');
+  empty.value = '';
+  select.append(empty);
+  for (const item of pinned ? [pinned, ...visible] : visible) {
+    const option = el('option', `${item.label || `Předmět #${item.item_id}`} · ${item.item_id}`);
+    option.value = String(item.item_id);
+    option.selected = item.item_id === selected?.item_id;
+    select.append(option);
+  }
+  if (!selected) select.value = '';
+  select.addEventListener('change', () => {
+    if (!validOwner()) return;
+    const chosen = equipmentById.get(`${id}:${select.value}`);
+    if (select.value && !chosen) return;
+    current.appearance.equipment = current.appearance.equipment.filter(item => item.slot !== id);
+    if (chosen) current.appearance.equipment.push({slot: id, item_id: chosen.item_id, display_id: chosen.display_id});
+    const focused = document.activeElement === select;
+    renderEquipmentSlot(slot, box, owner, version);
+    if (focused) box.querySelector('select').focus();
+    changed();
+  });
+  label.append(select);
+  const count = el('p', matches.length ? `Zobrazeno ${equipmentNumbers.format(visibleCount)} z ${equipmentNumbers.format(matches.length)}` : 'Žádná odpovídající výbava.', 'equipment-result-count');
+  count.id = `equipment-count-${id}`;
+  if (selectedOutsidePage) count.append(document.createTextNode(' · vybraný předmět ponechán'));
+  box.replaceChildren(label, count);
+  if (visibleCount < matches.length) {
+    const remaining = Math.min(equipmentPageSize, matches.length - visibleCount);
+    const more = el('button', `Zobrazit dalších ${equipmentNumbers.format(remaining)}`, 'text-button equipment-more');
+    more.type = 'button';
+    more.setAttribute('aria-label', `${slotName(slot)}: zobrazit dalších ${equipmentNumbers.format(remaining)}`);
+    more.addEventListener('click', () => {
+      if (!validOwner()) return;
+      equipmentPages.set(id, (equipmentPages.get(id) || 1) + 1);
+      renderEquipmentSlot(slot, box, owner, version);
+      (box.querySelector('.equipment-more') || box.querySelector('select')).focus();
     });
-    label.append(select);
-    return label;
+    box.append(more);
+  }
+}
+
+function renderEquipment() {
+  clearTimeout(equipmentSearchTimer);
+  const query = $('#equipment-search').value.trim().toLocaleLowerCase('cs');
+  if (query !== equipmentQuery) {
+    equipmentQuery = query;
+    equipmentPages.clear();
+    equipmentMatches = new Map([...equipmentBySlot].map(([slot, rows]) => [slot, query ? rows.filter(row => row.search.includes(query)) : rows]));
+  }
+  const matched = new Set();
+  for (const rows of equipmentMatches.values()) for (const row of rows) matched.add(row.item.item_id);
+  $('#equipment-catalog-status').textContent = query
+    ? `Nalezeno ${equipmentNumbers.format(matched.size)} z ${equipmentNumbers.format(equipmentTotal)} předmětů. Hledání prochází celý katalog.`
+    : `V katalogu ${equipmentNumbers.format(equipmentTotal)} předmětů. Hledej podle názvu, ID předmětu nebo vzhledu; další nabídku rozbalíš u jednotlivých pozic.`;
+  const owner = selectionVersion;
+  const version = ++equipmentRenderVersion;
+  const controls = $('#equipment-controls');
+  controls.replaceChildren(...catalog.equipment_slots.map(slot => {
+    const box = el('div', undefined, 'equipment-slot');
+    box.dataset.equipmentSlot = slotId(slot);
+    renderEquipmentSlot(slot, box, owner, version);
+    return box;
   }));
+}
+
+function queueEquipmentSearch() {
+  clearTimeout(equipmentSearchTimer);
+  const owner = selectionVersion;
+  equipmentSearchTimer = setTimeout(() => { if (owner === selectionVersion) renderEquipment(); }, 150);
 }
 
 function readForm() {
@@ -375,6 +460,8 @@ function renderLibrary() {
 
 function canLeave() { return !busy && (!dirty || window.confirm('Opustit neuložené změny této postavy?')); }
 function selectCharacter(doc) {
+  clearTimeout(equipmentSearchTimer);
+  equipmentPages.clear();
   ++selectionVersion;
   ++generationVersion;
   current = clone(doc);
@@ -464,7 +551,7 @@ function setupEvents() {
     }
     normalizeAppearance(); renderAppearance(); changed();
   });
-  $('#equipment-search').addEventListener('input', renderEquipment);
+  $('#equipment-search').addEventListener('input', queueEquipmentSearch);
   $('#clear-equipment').addEventListener('click', () => { current.appearance.equipment = []; renderEquipment(); changed(); });
   $('#save-character').addEventListener('click', () => task(save));
   $('#new-character').addEventListener('click', () => { if (canLeave()) { selectCharacter(defaults()); showTab('appearance'); $('#card-name').focus(); } });
@@ -565,6 +652,7 @@ async function init() {
     const session = await api('/api/session'); csrf = session.csrf_token;
     const results = await Promise.all([api('/api/catalog'), api('/api/characters')]);
     catalog = results[0]; characters = results[1].characters;
+    indexEquipment();
     $('#source-list').replaceChildren(...catalog.source_profiles.map(source => {
       const button = el('button', `＋ ${source.card.name}`, 'text-button');
       button.addEventListener('click', () => {

@@ -2,7 +2,8 @@
 
 The catalog contains numeric metadata only. No models or textures are copied.
 Customization combinations follow Player::ValidateAppearance with class 1 and
-creation options; equipment comes from actual CharStartOutfit/Item rows.
+creation options; equipment includes every visible Item row supported by a
+visual slot, validated against ItemDisplayInfo. Creation outfits add provenance.
 """
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ SLOT_NAMES = {"head": "Hlava", "shoulder": "Ramena", "shirt": "Košile", "chest"
               "hands": "Ruce", "back": "Plášť", "tabard": "Tabard", "main_hand": "Pravá ruka",
               "off_hand": "Levá ruka", "ranged": "Zbraň na dálku"}
 FILES = ("ChrRaces.dbc", "CharSections.dbc", "CharacterFacialHairStyles.dbc",
-         "CharStartOutfit.dbc", "Item.dbc")
+         "CharStartOutfit.dbc", "Item.dbc", "ItemDisplayInfo.dbc")
 
 
 def read_dbc(path: Path, expected_fields: int, expected_size: int | None = None):
@@ -43,12 +44,61 @@ def read_dbc(path: Path, expected_fields: int, expected_size: int | None = None)
             for index in range(records)]
 
 
+def build_equipment(items: dict, outfits: list, display_ids: set) -> tuple[list, dict]:
+    """Keep every real item identity, including shared looks and both hand slots."""
+    equipment = {}
+    supported = invalid_display = missing_display = 0
+    for item_id, item in sorted(items.items()):
+        slots = [slot for slot, allowed in SLOTS.items() if item[6] in allowed]
+        if not slots:
+            continue
+        supported += 1
+        if not item_id or item[5] in (0, 0xFFFFFFFF):
+            invalid_display += 1
+            continue
+        if item[5] not in display_ids:
+            missing_display += 1
+            continue
+        for slot in slots:
+            equipment[(slot, item_id, item[5])] = {
+                "slot": slot, "item_id": item_id, "display_id": item[5],
+                "inventory_type": item[6], "label": f"{SLOT_NAMES[slot]} #{item_id}",
+                "sources": ["Item.dbc · úplný katalog"]}
+
+    for outfit in outfits:
+        race_id, class_id = outfit[1] & 255, (outfit[1] >> 8) & 255
+        if race_id not in RACES:
+            continue
+        for item_id, display_id in zip(outfit[2:26], outfit[26:50]):
+            item = items.get(item_id)
+            if not item or item[5] != display_id:
+                continue
+            for slot in SLOTS:
+                row = equipment.get((slot, item_id, display_id))
+                if row is None:
+                    continue
+                label = f"{RACES[race_id]} · {CLASSES.get(class_id, str(class_id))}"
+                if label not in row["sources"]:
+                    row["sources"].append(label)
+
+    gear = sorted(equipment.values(), key=lambda row: (list(SLOTS).index(row["slot"]), row["item_id"]))
+    coverage = {"scope": "all-visible-equipment", "item_rows": len(items),
+                "supported_inventory_items": supported,
+                "item_count": len({row["item_id"] for row in gear}),
+                "slot_rows": len(gear), "display_count": len({row["display_id"] for row in gear}),
+                "excluded": {"unsupported_inventory_type": len(items) - supported,
+                             "invalid_item_or_display": invalid_display,
+                             "missing_display_metadata": missing_display}}
+    return gear, coverage
+
+
 def build_catalog(directory: Path) -> dict:
     race_rows = {row[0]: row for row in read_dbc(directory / FILES[0], 69)}
     sections = read_dbc(directory / FILES[1], 10)
     facial = read_dbc(directory / FILES[2], 8)
     outfits = read_dbc(directory / FILES[3], 77, 296)
     items = {row[0]: row for row in read_dbc(directory / FILES[4], 8)}
+    display_ids = {row[0] for row in read_dbc(directory / FILES[5], 25)}
     races = []
     for race_id, name in RACES.items():
         race = race_rows[race_id]
@@ -84,44 +134,9 @@ def build_catalog(directory: Path) -> dict:
         races.append({"id": race_id, "name": name,
                       "gender_models": {"0": race[4], "1": race[5]}, "variants": variants})
 
-    equipment = {}
-    for outfit in outfits:
-        race_id, class_id, gender = outfit[1] & 255, (outfit[1] >> 8) & 255, (outfit[1] >> 16) & 255
-        if race_id not in RACES:
-            continue
-        for item_id, display_id in zip(outfit[2:26], outfit[26:50]):
-            item = items.get(item_id)
-            if not item or display_id in (0, 0xFFFFFFFF) or item[5] != display_id:
-                continue
-            for slot, allowed in SLOTS.items():
-                if item[6] not in allowed:
-                    continue
-                key = (slot, item_id, display_id)
-                if key not in equipment:
-                    equipment[key] = {"slot": slot, "item_id": item_id, "display_id": display_id,
-                                      "inventory_type": item[6],
-                                      "label": f"{SLOT_NAMES[slot]} #{item_id}", "sources": []}
-                label = f"{RACES[race_id]} · {CLASSES.get(class_id, str(class_id))}"
-                if label not in equipment[key]["sources"]:
-                    equipment[key]["sources"].append(label)
-    # Creation outfits have almost no hats, capes or tabards. Supply a bounded
-    # selection of real classic item rows for every visual slot as well.
-    # Labels intentionally use IDs: item names do not exist in Item.dbc.
-    for slot, allowed in SLOTS.items():
-        displays = {row["display_id"] for row in equipment.values() if row["slot"] == slot}
-        for item_id, item in sorted(items.items()):
-            if len(displays) >= 8:
-                break
-            if item[6] not in allowed or not item[5] or item[5] in displays:
-                continue
-            equipment[(slot, item_id, item[5])] = {
-                "slot": slot, "item_id": item_id, "display_id": item[5],
-                "inventory_type": item[6], "label": f"{SLOT_NAMES[slot]} #{item_id}",
-                "sources": ["Item.dbc · výběr vzhledů"]}
-            displays.add(item[5])
-    gear = sorted(equipment.values(), key=lambda row: (list(SLOTS).index(row["slot"]), row["item_id"]))
+    gear, coverage = build_equipment(items, outfits, display_ids)
     return {"schema_version": 1, "client_build": 12340,
-            "source": {"kind": "local-client-dbc", "files": [
+            "source": {"kind": "local-client-dbc", "equipment": coverage, "files": [
                 {"name": name, "sha256": hashlib.sha256((directory / name).read_bytes()).hexdigest()}
                 for name in FILES]},
             "equipment_slots": [{"id": slot, "name": SLOT_NAMES[slot], "inventory_types": list(types)}

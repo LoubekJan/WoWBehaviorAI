@@ -112,7 +112,12 @@ export function createCharacterPreview(container, {onStatus = () => {}} = {}) {
       if (!Number.isFinite(height) || height <= 0) throw Error('Invalid model bounds');
       next.scale.setScalar(2.05 / height); next.position.y = -bounds.min.y * 2.05 / height;
       release(); group = next; resources = allocated; pendingResources = []; scene.add(group);
-      const incomplete = [[0, 0, a.skin], [1, a.face, a.skin], [2, a.facial_hair, a.hair_color], [3, a.hair_style, a.hair_color], [4, 0, a.skin]].some(([section, style, color]) => variant.sections.find(row => row.section === section && row.style === style && row.color === color)?.missing_layers?.length);
+      const incompleteGear = selectedGear.some(item => {
+        if (!surfaceSlots.includes(item.slot)) return false;
+        const metadata = manifest.equipment?.[String(item.display_id)];
+        return !metadata || metadata.missing_layers?.[String(a.gender)]?.length;
+      });
+      const incomplete = incompleteGear || [[0, 0, a.skin], [1, a.face, a.skin], [2, a.facial_hair, a.hair_color], [3, a.hair_style, a.hair_color], [4, 0, a.skin]].some(([section, style, color]) => variant.sections.find(row => row.section === section && row.style === style && row.color === color)?.missing_layers?.length);
       const omitted = selectedGear.length ? ` Textury oděvu: ${shownSlots.size} slotů. Objemové díly výbavy, pláště, zbraně a helmy uvidíš až ve hře.` : '';
       status('ready', 'Původní model 3.3.5a · statická póza', 'Geometrie, pleť, obličej a vlasy z místního klientu. Tažením otočíš; kolečkem přiblížíš.' + omitted + (incomplete ? ' Některé texturové vrstvy v klientu chybí; náhled je částečný.' : ''));
     } catch { pendingResources.forEach(item => item.dispose()); if (!dead && ticket === sequence) { release(); status('error', 'Tento vzhled se nepodařilo zobrazit.', 'Zkontroluj modelová data klientu. Uložená karta ani export vzhledu se tím nemění.'); } }

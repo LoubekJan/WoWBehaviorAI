@@ -1,8 +1,12 @@
 """Bounded legacy model decoding, independent of proprietary client assets."""
 import importlib.util
+import json
 from pathlib import Path
 import struct
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("preview_assets", Path(__file__).resolve().parents[1] / "build_preview_assets.py")
 MODULE = importlib.util.module_from_spec(SPEC)
@@ -113,6 +117,121 @@ class PaletteAlphaTests(unittest.TestCase):
         for blp1 in (False, True):
             with self.subTest(blp1=blp1):
                 self.assertEqual(list(self.image(1, bytes((0b1010,)), blp1).getchannel("A").getdata()), [0, 255, 0, 255])
+
+
+class FullEquipmentPreviewTests(unittest.TestCase):
+    def test_raw_member_cache_is_bounded_lru_and_missing_names_are_reused(self):
+        class Archive:
+            def __init__(self):
+                self.calls = []
+
+            def read_file(self, name):
+                self.calls.append(name.lower())
+                return None if name.lower() == "missing" else name.lower().encode() * 2
+
+        with tempfile.TemporaryDirectory() as root, patch.dict("sys.modules", {"mpyq": SimpleNamespace(MPQArchive=None)}):
+            client = MODULE.Client(Path(root))
+        client.MAX_CACHE_BYTES = 4
+        archive = Archive()
+        client.archives = [archive]
+        self.assertEqual(client.read("A"), b"aa")
+        self.assertEqual(client.read("B"), b"bb")
+        self.assertEqual(client.read("a"), b"aa")
+        self.assertEqual(client.read("C"), b"cc")
+        self.assertEqual(list(client.cache), ["a", "c"])
+        self.assertEqual(client.cache_bytes, 4)
+        self.assertEqual(archive.calls.count("a"), 1)
+        self.assertEqual(client.read("large"), b"largelarge")
+        self.assertNotIn("large", client.cache)
+        self.assertEqual(client.cache_bytes, 4)
+        for name in ("missing", "MISSING"):
+            with self.assertRaises(FileNotFoundError):
+                client.read(name)
+        self.assertEqual(archive.calls.count("missing"), 1)
+        for name in ("../secret", "C:/secret", "\\secret", ""):
+            with self.assertRaises(ValueError):
+                client.read(name)
+
+    def test_equipment_only_adds_full_metadata_and_preserves_existing_models(self):
+        from PIL import Image
+
+        def row(identity):
+            values = [0] * 23
+            values[0], values[7:10], values[15], values[16] = identity, [1, 2, 3], 1, 2
+            if identity == 400:
+                values[15] = 3
+            return tuple(values)
+
+        def fake_dbc(path):
+            if path.name == "ItemDisplayInfo.dbc":
+                return [row(identity) for identity in range(1, 401)], lambda offset: {0: "", 1: "cloth", 2: "absent", 3: "bad"}[offset]
+            return [], lambda _offset: ""
+
+        class ArchiveClient:
+            def __init__(self, _directory):
+                self.reads = []
+
+            def read(self, name):
+                self.reads.append(name)
+                if "bad_M.blp" in name:
+                    raise RuntimeError("Unsupported compression type.")
+                if "cloth_U.blp" in name or "bad_U.blp" in name:
+                    return b"fixture BLP"
+                raise FileNotFoundError(name)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "preview"
+            (output / "models").mkdir(parents=True)
+            mesh = output / "models/1_0.json"
+            mesh.write_bytes(b"previous private model bytes")
+            original = {"schema_version": 1, "format": "wow335-native-static", "client_build": 12340,
+                        "variants": {"1_0": {"mesh": "models/1_0.json", "sections": [], "retained": "unchanged"}},
+                        "equipment": {"old": {}}, "asset_revision": "old"}
+            (output / "manifest.json").write_text(json.dumps(original), encoding="utf-8")
+            catalog = root / "catalog.json"
+            # More entries than the old whole-catalog bound, plus a declared
+            # missing display that must be reported without losing other gear.
+            catalog.write_text(json.dumps({"schema_version": 1, "client_build": 12340,
+                                           "equipment": [{"display_id": i} for i in range(1, 401)] + [{"display_id": 999}]}), encoding="utf-8")
+            with patch.object(MODULE, "Client", ArchiveClient), patch.object(MODULE, "dbc", side_effect=fake_dbc), \
+                    patch.object(MODULE, "decode_blp", return_value=Image.new("RGBA", (2, 2), (20, 30, 40, 255))):
+                result = MODULE.build(root, output, [1], catalog, equipment_only=True)
+            self.assertEqual(mesh.read_bytes(), b"previous private model bytes")
+            self.assertEqual(result["variants"], original["variants"])
+            self.assertEqual(len(result["equipment"]), 400)
+            self.assertNotIn("old", result["equipment"])
+            self.assertEqual(result["equipment_requested_displays"], 401)
+            self.assertEqual(result["equipment_missing_display_ids"], [999])
+            self.assertEqual(result["missing_equipment_layer_count"], 800)
+            gear = result["equipment"]["400"]
+            self.assertEqual(gear["geoset_groups"], [1, 2, 3])
+            self.assertEqual(gear["missing_layers"], {"0": [1], "1": [1]})
+            for layers in gear["layers"].values():
+                self.assertIsNotNone(layers[0])
+                self.assertTrue((output / layers[0]).is_file())
+                self.assertIsNone(layers[1])
+            self.assertEqual(result["equipment_supported"], "body-textures-only")
+            self.assertRegex(result["equipment_catalog_sha256"], r"^[a-f0-9]{64}$")
+            self.assertRegex(result["asset_revision"], r"^[a-f0-9]{64}$")
+            self.assertFalse((output / "manifest.json.tmp").exists())
+            self.assertEqual(json.loads((output / "manifest.json").read_text()), result)
+
+    def test_revision_covers_metadata_changes_when_texture_bytes_are_reused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "unchanged.png").write_bytes(b"same texture bytes")
+            manifest = {"equipment": {"1": {"geoset_groups": [1, 2, 3]}}}
+            first = MODULE.asset_revision(root, manifest)
+            self.assertEqual(first, MODULE.asset_revision(root, {**manifest, "asset_revision": "ignored"}))
+            manifest["equipment"]["1"]["geoset_groups"] = [2, 2, 3]
+            self.assertNotEqual(first, MODULE.asset_revision(root, manifest))
+            # A manifest itself and a leftover temporary publication are not
+            # recursive inputs to the identity of their own assets.
+            before = MODULE.asset_revision(root, manifest)
+            (root / "manifest.json").write_text("old metadata")
+            (root / "manifest.json.tmp").write_text("interrupted metadata")
+            self.assertEqual(before, MODULE.asset_revision(root, manifest))
 
 if __name__ == "__main__":
     unittest.main()
