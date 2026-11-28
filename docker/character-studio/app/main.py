@@ -119,6 +119,8 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
         response.headers["X-Frame-Options"] = "SAMEORIGIN"
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
+        elif request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
         return response
 
     @app.exception_handler(StoreError)

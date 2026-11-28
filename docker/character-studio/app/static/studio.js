@@ -668,7 +668,7 @@ async function init() {
       selectCharacter({...defaults(), card: clone(source.card), appearance: clone(source.appearance)});
     } else { normalizeAppearance(); renderForm(); renderLibrary(); }
     try {
-      const module = await import('/static/model-preview.js');
+      const module = await import('/static/model-preview.js?v=wardrobe-20261128-1');
       preview = await module.createCharacterPreview($('#model-preview'), {onStatus: setModelStatus});
       previewKey = ''; renderSummary();
     } catch {
