@@ -172,6 +172,9 @@ services:
       AI_NPC_MODEL_NAME: ${AI_NPC_MODEL_NAME:-}
       AI_NPC_MODEL_API_KEY: ${AI_NPC_MODEL_API_KEY:-}
       AI_NPC_MODEL_TIMEOUT_MS: ${AI_NPC_MODEL_TIMEOUT_MS:-10000}
+      AI_CHARACTER_STUDIO_ENABLED: ${AI_CHARACTER_STUDIO_ENABLED:-1}
+      AI_CHARACTER_STUDIO_TIMEOUT_MS: ${AI_CHARACTER_STUDIO_TIMEOUT_MS:-180000}
+      AI_CHARACTER_STUDIO_MAX_TOKENS: ${AI_CHARACTER_STUDIO_MAX_TOKENS:-6144}
     healthcheck:
       test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 10s

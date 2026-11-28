@@ -1,5 +1,48 @@
 # Ateliér postav
 
+## Generátor celé charakterové karty
+
+Tlačítko **Navrhnout celou kartu s AI** u hlavičky postavy i v části Příběh
+otevře generátor se seznamem modelů ze stejného nakonfigurovaného AI serveru.
+Výběr platí pro jeden autorský požadavek; nemění model ani zapnutí herního
+LLM řízení. Seznam lze obnovit. Nedostupný model nebo chybná odpověď se
+zobrazí jako chyba, nikoli jako vymyšlený náhradní návrh.
+
+1. Vyberte novou kartu ze zadání nebo úpravu současné. Nová karta může začít
+   bez jména; stačí popsat zamýšlenou postavu.
+2. Zvolte nabízený model. Výchozí je nakonfigurovaný model, pokud ho server
+   stále nabízí. Není-li dostupný, vyberte jiný z nabídky.
+3. Rozhodněte, zda navrhnout také vzhled a výbavu. U uložené postavy se
+   standardně zachovají; u nové je lze vytvořit spolu se zbytkem karty.
+4. Generátor navrhne jméno, povolání, frakci, věk, domov, rysy, hodnoty,
+   cíle, obavy, vztahy, poznámky, životopis i osobnost. Všechny texty lze
+   před převzetím upravit. Vzhled a oblečení mají čitelný souhrn a po
+   převzetí je lze doladit v běžném editoru a 3D náhledu.
+5. Převzetí znovu ověří celou kartu. Vytvoří pouze neuložený návrh;
+   **Uložit postavu** je samostatný krok. Úprava současné karty zachovává
+   její ID, revizi, mapu a přiřazení k NPC. Nová karta má nový návrh a prázdný cíl.
+
+Volby vzhledu vycházejí z ověřených kombinací všech deseti ras a obou
+pohlaví. Pro výbavu se z úplného katalogu vyberou kandidáti podle zadání,
+povolání, frakce nebo výslovného ID; již oblečené položky jsou vždy zachované
+mezi možnostmi. Model vybírá jen nabídnuté volby. Skutečné parametry a
+`display_id` doplní server z katalogu a před převzetím je znovu ověří.
+Změna postavy, modelu či zadání zneplatní opožděný návrh. Generování může
+včetně přípravy vybraného modelu trvat několik minut.
+
+Provoz: `AI_CHARACTER_STUDIO_ENABLED=1` zapíná autorství nezávisle na
+`AI_NPC_MODEL_ENABLED`. Nastavení URL a klíče přebírá z dosavadního
+poskytovatele; tyto hodnoty se neposílají do prohlížeče. Volitelné
+`AI_CHARACTER_STUDIO_TIMEOUT_MS` má výchozí hodnotu 180000 (nejvýše 300000)
+a `AI_CHARACTER_STUDIO_MAX_TOKENS` výchozí 6144. Nasazení této funkce mění
+jen služby `ai-server` a `character-studio`, nevyžaduje překlad ani restart světa.
+
+API: `GET /api/generation-models`, `POST /api/generate-card` a
+`POST /api/validate-generated-card`. Celý návrh obsahuje pouze `profile`,
+`authoring`, `appearance`, `suggestions` a použitý `model`; neobsahuje
+technické identity, příkazy nebo údaje pro připojení. Původní
+`POST /api/generate` zůstává podporovaný pro starší klienty generující dva texty.
+
 ## Aktivní řízení AI World — living-v12
 
 Profil `living-v12` nabízí stejných 45 současných postav a jejich vlastní šablony
@@ -98,8 +141,9 @@ podporovaného profilu podle [provozního návodu](../README_DEV.md).
   V profilu `full-v8` se jméno používá i nad postavou a povolání jako podtitul
   její samostatné herní šablony. Frakce, domov a ostatní autorské podklady
   nepřepisují herní faction template, pozici spawnu, combat AI, úkoly ani zásobování.
-- Životopis a osobnost pro stávající LLM agenty. Qwen umí navrhnout oba texty
-  ze zadaných podkladů; autor návrh upraví a výslovně převezme.
+- Úplnou charakterovou kartu pomocí zvoleného modelu na AI serveru;
+  autor návrh upraví a výslovně převezme. Životopis a osobnost zůstávají
+  ve stejném formátu pro podporované LLM agenty.
 
 Návrhy se ukládají do SQLite v samostatném Docker volume
 `aitc_lab_character-studio-data`. Uložení, import ani generování nic nemění

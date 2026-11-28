@@ -57,7 +57,7 @@ from .model_provider import (
 
 from .recovery import router as recovery_router, get_recovery_config
 from .npc_agent import router as npc_agent_router, get_npc_config
-from .character_studio import router as character_studio_router
+from .character_studio import router as character_studio_router, get_authoring_config
 
 app = FastAPI(title="ai-server", version="0.1.0")
 app.include_router(recovery_router)
@@ -83,6 +83,7 @@ def health(config: ModelProviderConfig = Depends(get_task_model_config)) -> dict
     # process's own static configuration, never a live check of the
     # provider - see model_provider.py's module docstring for why a
     # provider call never happens outside /dynamic-task itself.
+    character_authoring = get_authoring_config(get_npc_config())
     return {
         "status": "ok",
         "task_model_enabled": config.enabled,
@@ -91,6 +92,8 @@ def health(config: ModelProviderConfig = Depends(get_task_model_config)) -> dict
         "recovery_model_configured": get_recovery_config().configured,
         "npc_model_enabled": get_npc_config().enabled,
         "npc_model_configured": get_npc_config().configured,
+        "character_studio_model_enabled": character_authoring.enabled,
+        "character_studio_model_configured": character_authoring.configured,
     }
 
 

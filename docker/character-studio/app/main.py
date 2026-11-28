@@ -20,7 +20,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
 from .catalog import CatalogStore
-from .models import (Appearance, Authoring, Card, DraftInput, DraftUpdate, GenerationInput, TargetIdentity, default_appearance,
+from .models import (Appearance, Authoring, Card, DraftInput, DraftUpdate, FullGenerationInput, GeneratedCardProposal,
+                     GenerationInput, GenerationModelChoice, TargetIdentity, default_appearance,
                      import_profile, native_profile, native_template, plain, strict_json, validate_appearance)
 from .storage import DraftStore, StoreError
 from .targets import TargetRegistry
@@ -31,6 +32,9 @@ APP_DIR = Path(__file__).parent
 mimetypes.add_type("text/javascript", ".js")
 MAX_REQUEST_BYTES = 65536
 MAX_GENERATION_BYTES = 32768
+MAX_FULL_GENERATION_BYTES = 65536
+MAX_FULL_CONTEXT_BYTES = 128 * 1024
+MAX_MODEL_LIST_BYTES = 65536
 COOKIE_NAME = "character_studio_session"
 
 
@@ -240,7 +244,10 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
                 async with httpx.AsyncClient(timeout=2, transport=app.state.ai_transport) as client:
                     response = await client.get(app.state.ai_url.rstrip("/") + "/health")
                     health = response.json()
-                    available = response.status_code == 200 and isinstance(health, dict) and health.get("npc_model_enabled") is True and health.get("npc_model_configured") is True
+                    if isinstance(health, dict):
+                        authoring_health = "character_studio_model_enabled" in health or "character_studio_model_configured" in health
+                        enabled_key, configured_key = ("character_studio_model_enabled", "character_studio_model_configured") if authoring_health else ("npc_model_enabled", "npc_model_configured")
+                        available = response.status_code == 200 and health.get(enabled_key) is True and health.get(configured_key) is True
             except (httpx.HTTPError, ValueError):
                 pass
         registry = targets()
@@ -365,6 +372,89 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
                 "Editor nic automaticky nemění v běžícím světě. Uchovejte charakterový draft pro další úpravy.\n")
         return Response(archive.getvalue(), media_type="application/zip",
                         headers={"Content-Disposition": f'attachment; filename="character-{profile["spawn_id"]}.zip"'})
+
+    @app.get("/api/generation-models")
+    async def generation_models():
+        unavailable = {"available": False, "default_model": "", "models": [],
+                       "reason": "Seznam modelů není dostupný. Zkuste jej znovu načíst."}
+        if not app.state.ai_url:
+            return unavailable
+        body = bytearray()
+        try:
+            async with httpx.AsyncClient(timeout=12, transport=app.state.ai_transport) as client:
+                async with client.stream("GET", app.state.ai_url.rstrip("/") + "/character-studio/models") as response:
+                    if response.status_code != 200:
+                        return unavailable
+                    async for chunk in response.aiter_bytes():
+                        body.extend(chunk)
+                        if len(body) > MAX_MODEL_LIST_BYTES:
+                            return unavailable
+            result = strict_json(bytes(body))
+            if (not isinstance(result, dict) or set(result) != {"available", "default_model", "models", "reason"}
+                    or type(result["available"]) is not bool or not isinstance(result["models"], list)
+                    or len(result["models"]) > 256 or not isinstance(result["default_model"], str)):
+                return unavailable
+            choices = [GenerationModelChoice.model_validate(row).model_dump() for row in result["models"]]
+            identities = {row["id"] for row in choices}
+            if (len(identities) != len(choices) or not result["available"] or not choices
+                    or result["default_model"] and result["default_model"] not in identities):
+                return unavailable
+            return {"available": True, "default_model": result["default_model"], "models": choices, "reason": ""}
+        except (httpx.HTTPError, ValueError, UnicodeError, RecursionError):
+            # Never expose a backend address, key or arbitrary upstream error.
+            return unavailable
+
+    @app.post("/api/validate-generated-card")
+    async def validate_generated_card(request: Request):
+        proposal = await payload(request, GeneratedCardProposal)
+        try:
+            check_appearance(proposal.appearance)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return proposal.model_dump()
+
+    @app.post("/api/generate-card")
+    async def generate_card(request: Request):
+        draft = await payload(request, FullGenerationInput)
+        check_draft(draft)
+        if not app.state.ai_url:
+            raise HTTPException(503, "Generátor postav není nakonfigurovaný.")
+        # Import lazily so existing draft/export paths do not depend on model
+        # inference. This module grounds all choices in the reviewed catalog.
+        from .generation import prepare_generation, resolve_generation
+        snapshot = catalog_snapshot()
+        try:
+            model_payload, grounding = prepare_generation(draft, snapshot.data)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if len(json.dumps(model_payload, ensure_ascii=False).encode("utf-8")) > MAX_FULL_CONTEXT_BYTES:
+            raise HTTPException(422, "Podklady pro celou kartu přesahují 128 KiB. Zkraťte autorské poznámky.")
+        body = bytearray()
+        try:
+            async with httpx.AsyncClient(timeout=310, transport=app.state.ai_transport) as client:
+                async with client.stream("POST", app.state.ai_url.rstrip("/") + "/character-studio/generate-card", json=model_payload) as response:
+                    messages = {422: "Vybraný model nebo podklady návrhu nejsou platné.",
+                                429: "Model právě zpracovává jiný návrh. Zkuste to za chvíli.",
+                                503: "Generátor nebo vybraný model není dostupný.",
+                                504: "Model nestihl vytvořit celou kartu v časovém limitu."}
+                    if response.status_code in messages:
+                        raise HTTPException(response.status_code, messages[response.status_code])
+                    if response.status_code != 200:
+                        raise HTTPException(502, "Model nevrátil platný návrh celé karty. Uložená postava zůstává beze změny.")
+                    async for chunk in response.aiter_bytes():
+                        body.extend(chunk)
+                        if len(body) > MAX_FULL_GENERATION_BYTES:
+                            raise HTTPException(502, "Návrh celé karty je příliš velký.")
+            proposal = resolve_generation(strict_json(bytes(body)), grounding, draft)
+            validated = GeneratedCardProposal.model_validate(proposal)
+            check_appearance(validated.appearance)
+            return validated.model_dump()
+        except httpx.TimeoutException:
+            raise HTTPException(504, "Model nestihl vytvořit celou kartu v časovém limitu.") from None
+        except httpx.HTTPError:
+            raise HTTPException(503, "Spojení s generátorem postav není dostupné.") from None
+        except (ValueError, UnicodeError, RecursionError):
+            raise HTTPException(502, "Model nevrátil platný návrh celé karty. Uložená postava zůstává beze změny.") from None
 
     @app.post("/api/generate")
     async def generate(request: Request):

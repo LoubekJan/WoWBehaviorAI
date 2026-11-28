@@ -162,6 +162,84 @@ class GenerationInput(DraftInput):
         return plain(value, 4096)
 
 
+class FullGenerationInput(GenerationInput):
+    model: str = Field(min_length=1, max_length=256)
+    generate_appearance: bool = True
+
+    @field_validator("model")
+    @classmethod
+    def valid_model(cls, value):
+        return plain(value, 512, lines=False, nonempty=True)
+
+
+class GeneratedProfile(StrictModel):
+    # Deliberately excludes runtime identity and draft-storage metadata.
+    name: str = Field(min_length=1, max_length=32)
+    backstory: str
+    personality: str
+
+    @field_validator("name")
+    @classmethod
+    def valid_name(cls, value):
+        return plain(value, 80, lines=False, nonempty=True)
+
+    @field_validator("backstory", "personality")
+    @classmethod
+    def valid_lore(cls, value, info):
+        return plain(value, 8192 if info.field_name == "backstory" else 2048, nonempty=True)
+
+
+class GeneratedAuthoring(Authoring):
+    @model_validator(mode="before")
+    @classmethod
+    def complete_fields(cls, value):
+        if not isinstance(value, dict) or set(value) != set(AUTHOR_FIELDS):
+            raise ValueError("Úplný návrh musí obsahovat všechny autorské podklady.")
+        return value
+
+    @field_validator("role")
+    @classmethod
+    def exportable_role(cls, value):
+        return plain(value, 80, lines=False)
+
+
+class GeneratedAppearance(Appearance):
+    @model_validator(mode="before")
+    @classmethod
+    def complete_fields(cls, value):
+        if not isinstance(value, dict) or set(value) != set(Appearance.model_fields):
+            raise ValueError("Úplný návrh musí obsahovat všechny volby vzhledu.")
+        return value
+
+
+class GeneratedCardProposal(StrictModel):
+    profile: GeneratedProfile
+    authoring: GeneratedAuthoring
+    appearance: GeneratedAppearance
+    suggestions: list[str] = Field(max_length=4)
+    model: str = Field(min_length=1, max_length=256)
+
+    @field_validator("model")
+    @classmethod
+    def valid_model(cls, value):
+        return plain(value, 512, lines=False, nonempty=True)
+
+    @field_validator("suggestions")
+    @classmethod
+    def valid_suggestions(cls, values):
+        return [plain(value, 512, lines=False, nonempty=True) for value in values]
+
+
+class GenerationModelChoice(StrictModel):
+    id: str = Field(min_length=1, max_length=256)
+    name: str = Field(min_length=1, max_length=256)
+
+    @field_validator("id", "name")
+    @classmethod
+    def valid_label(cls, value):
+        return plain(value, 512, lines=False, nonempty=True)
+
+
 def validate_appearance(appearance: Appearance, catalog: dict, *, equipment_keys=None) -> None:
     race = next((r for r in catalog.get("races", []) if r.get("id") == appearance.race), None)
     variant = next((v for v in (race or {}).get("variants", []) if v.get("gender") == appearance.gender), None)
