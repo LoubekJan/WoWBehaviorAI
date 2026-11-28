@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 
@@ -160,13 +161,88 @@ bool AIWorldMgr::IsNpcAgent(AgentRecord const& record) const
         (participation == SpawnParticipationMode::FullAgent || participation == SpawnParticipationMode::LightweightBackground);
 }
 
+char const* AIWorldMgr::NpcAgentAppearanceFailure(NpcAgentAppearance const& appearance) const
+{
+    auto const* record = _registry.Find(AgentId{appearance.SpawnId});
+    if (!record) return NpcAgentAppearanceBindingFailure(appearance, nullptr);
+    auto const* spawn = sObjectMgr->GetCreatureData(record->SpawnId);
+    auto participation = _spawnParticipationCatalog.Resolve(record->SpawnId);
+    NpcAgentAppearanceBinding binding{record->Id.Value, record->MapId, record->SpawnId,
+        record->ControlMode == AgentControlMode::AIWorldControlled,
+        _restrictAgentsToSimulationScope && InSimulationMembership(record->MapId, record->SpawnId),
+        participation == SpawnParticipationMode::FullAgent || participation == SpawnParticipationMode::LightweightBackground,
+        spawn && spawn->mapId == record->MapId && sObjectMgr->GetCreatureTemplate(spawn->id)};
+    return NpcAgentAppearanceBindingFailure(appearance, &binding);
+}
+
+void AIWorldMgr::InitializeNpcAgentAppearances()
+{
+    std::string profilesDirectory = sConfigMgr->GetStringDefault("AIWorld.NpcAgentProfilesDirectory", "data/npc_agents");
+    std::string appearanceDirectory = sConfigMgr->GetStringDefault("AIWorld.NpcAgentAppearancesDirectory",
+        (std::filesystem::path(profilesDirectory).parent_path() / "npc_appearances").string());
+    std::string overrides = sConfigMgr->GetStringDefault("AIWorld.CharacterOverridesDirectory", "");
+    std::string appearanceOverrides = overrides.empty() ? "" :
+        (std::filesystem::path(overrides) / "npc_appearances").string();
+    auto issues = _npcAgentAppearances.LoadRuntime(appearanceDirectory, [&](NpcAgentAppearance const& appearance) -> char const*
+    {
+        if (auto const* failure = NpcAgentAppearanceFailure(appearance)) return failure;
+        return ValidateNativeNpcAgentAppearance(appearance) ? nullptr : "appearance is invalid for native client data";
+    }, appearanceOverrides);
+    for (auto const& issue : issues)
+        TC_LOG_ERROR("ai.world", "Authored NPC appearance ignored: file={} spawn={} reason={}; valid base/template remains active",
+            issue.Filename, issue.Identity, issue.Reason);
+    TC_LOG_INFO("ai.world", "Authored NPC visuals loaded independently of LLM control: appearances={}", _npcAgentAppearances.Size());
+    std::string receiptFile = sConfigMgr->GetStringDefault("AIWorld.CharacterAppearanceReceiptFile", "");
+    if (!receiptFile.empty())
+    {
+        // The destination is operator configuration, never an authoring field.
+        // Keep the previous complete file until atomic rename succeeds. A
+        // receipt write failure does not take down the world; the deployment
+        // worker rejects stale/missing acceptance and restores the old state.
+        std::filesystem::path destination(receiptFile), temporary(receiptFile + ".tmp");
+        bool written = false;
+        try
+        {
+            std::ofstream receipt(temporary, std::ios::binary | std::ios::trunc);
+            if (receipt)
+            {
+                receipt << BuildNpcAgentAppearanceReceipt(_npcAgentAppearances);
+                receipt.close();
+                if (receipt)
+                {
+                    std::error_code error;
+                    std::filesystem::rename(temporary, destination, error);
+                    written = !error;
+                }
+            }
+        }
+        catch (std::filesystem::filesystem_error const&) { }
+        catch (std::ios_base::failure const&) { }
+        if (!written)
+        {
+            std::error_code error;
+            std::filesystem::remove(temporary, error);
+            TC_LOG_ERROR("ai.world", "Authored NPC appearance acceptance receipt could not be written; deployment verification must fail closed");
+        }
+    }
+}
+
+void AIWorldMgr::UpdateNpcAgentAppearance(AgentRecord const& record, Creature& creature) const
+{
+    auto const* appearance = _npcAgentAppearances.Get(record.SpawnId);
+    if (appearance && record.RuntimeGuid == creature.GetGUID() && !NpcAgentAppearanceFailure(*appearance))
+        ApplyNpcAgentAppearance(creature, *appearance);
+}
+
 void AIWorldMgr::InitializeNpcAgents()
 {
     if (!_npcAgentEnabled) return;
     if (!_enabled || !_livingRolesEnabled || !_livingRoleExtensionsEnabled || !_restrictAgentsToSimulationScope)
         throw std::runtime_error("NPC agents require enabled scoped AIWorld and living role action capabilities");
     std::string profilesDirectory = sConfigMgr->GetStringDefault("AIWorld.NpcAgentProfilesDirectory", "data/npc_agents");
-    _npcAgentAppearances.Clear();
+    std::string overrides = sConfigMgr->GetStringDefault("AIWorld.CharacterOverridesDirectory", "");
+    std::string profileOverrides = overrides.empty() ? "" :
+        (std::filesystem::path(overrides) / "npc_agents").string();
     auto profileIssues = _npcAgentProfiles.LoadRuntime(profilesDirectory, [&](NpcAgentProfile const& profile) -> char const*
     {
         auto const* record = _registry.Find(profile.Agent);
@@ -181,7 +257,7 @@ void AIWorldMgr::InitializeNpcAgents()
         if (auto const* spawn = sObjectMgr->GetCreatureData(record->SpawnId))
             return _npcAgentTemplateAliases.ProfileFailure(profile.MapId, profile.SpawnId, spawn->id, profile.Name);
         return nullptr;
-    }, 16);
+    }, 16, profileOverrides);
     for (auto const& issue : profileIssues)
         TC_LOG_ERROR("ai.world", "LLM NPC profile ignored: file={} agent={} reason={}",
             issue.Filename, issue.Identity, issue.Reason);
@@ -191,31 +267,17 @@ void AIWorldMgr::InitializeNpcAgents()
         TC_LOG_ERROR("ai.world", "LLM NPC controller disabled: no eligible authored profiles; world startup continues");
         return;
     }
-    std::string appearanceDirectory = sConfigMgr->GetStringDefault("AIWorld.NpcAgentAppearancesDirectory",
-        (std::filesystem::path(profilesDirectory).parent_path() / "npc_appearances").string());
-    auto appearanceIssues = _npcAgentAppearances.LoadRuntime(appearanceDirectory, [&](NpcAgentAppearance const& appearance) -> char const*
-    {
-        auto const* profile = _npcAgentProfiles.Get(AgentId{appearance.SpawnId});
-        if (!profile) return "appearance has no eligible LLM profile";
-        if (profile->MapId != appearance.MapId || profile->SpawnId != appearance.SpawnId)
-            return "appearance profile identity or map mismatch";
-        if (!ValidateNativeNpcAgentAppearance(appearance)) return "appearance is invalid for native client data";
-        return nullptr;
-    });
-    for (auto const& issue : appearanceIssues)
-        TC_LOG_ERROR("ai.world", "LLM NPC appearance ignored: file={} spawn={} reason={}; creature template remains active",
-            issue.Filename, issue.Identity, issue.Reason);
     TC_LOG_INFO("ai.world", "LLM NPC controller enabled: profiles={} appearances={} intervalMs={} maxInFlight={}",
         _npcAgentProfiles.Size(), _npcAgentAppearances.Size(), _npcAgentIntervalMs, _npcAgentMaxInFlight);
 }
 
 bool AIWorldMgr::SendNpcAgentAppearance(Player& observer, Creature const& creature) const
 {
-    if (!_npcAgentEnabled || !observer.IsInWorld() || !creature.IsInWorld() || observer.GetMap() != creature.GetMap() ||
+    if (!observer.IsInWorld() || !creature.IsInWorld() || observer.GetMap() != creature.GetMap() ||
         !observer.HaveAtClient(&creature) || !observer.CanSeeOrDetect(&creature)) return false;
     auto const* appearance = _npcAgentAppearances.Get(creature.GetSpawnId());
     auto const* record = _registry.FindBySpawn(creature.GetMapId(), creature.GetSpawnId());
-    if (!appearance || appearance->MapId != creature.GetMapId() || !record || !IsNpcAgent(*record) ||
+    if (!appearance || appearance->MapId != creature.GetMapId() || !record || NpcAgentAppearanceFailure(*appearance) ||
         record->RuntimeGuid != creature.GetGUID() || !creature.HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE)) return false;
     if (creature.HasAuraType(SPELL_AURA_TRANSFORM) || creature.HasAuraType(SPELL_AURA_MOD_SHAPESHIFT) ||
         creature.HasAuraType(SPELL_AURA_CLONE_CASTER)) return false;
@@ -427,11 +489,6 @@ void AIWorldMgr::UpdateNpcAgent(AgentRecord& record, Creature& creature, uint64 
     if (!record.LivingRole.Advice.LifetimeAt) record.LivingRole.Advice.LifetimeAt = now;
     if (!NpcAvailable(creature, GetSimulationScope()))
     { StopNpcAgentAction(record, creature, "UNAVAILABLE"); state.InvalidatePending(); return; }
-    if (!state.AppearanceApplied)
-    {
-        auto const* appearance = _npcAgentAppearances.Get(record.SpawnId);
-        state.AppearanceApplied = !appearance || ApplyNpcAgentAppearance(creature, *appearance);
-    }
     ExpireNpcSpeechTurns(state, now);
     if (state.ActionAt)
     {

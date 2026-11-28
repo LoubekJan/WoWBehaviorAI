@@ -149,19 +149,46 @@ def spec_from_document(document: dict, population=None) -> TemplateSpec:
         plain(document['name'], 80, required=True, characters=32), plain(document['title'], 80))
 
 
-def load_descriptors(directory: Path = DIRECTORY, profiles_dir: Path = PROFILES, population=None) -> tuple[TemplateSpec, ...]:
+def _descriptor_files(directory: Path):
     if not directory.exists(): return ()
     require(directory.is_dir() and not directory.is_symlink(), 'Invalid character template directory')
-    files = sorted(directory.glob('*.json'))
+    files = tuple(sorted(directory.glob('*.json')))
+    require(len(files) <= MAX_FILES, 'Character template catalog exceeds the reviewed population')
+    return files
+
+
+def load_descriptors(directory: Path = DIRECTORY, profiles_dir: Path = PROFILES, population=None,
+                     *, overrides_dir: Path | None = None) -> tuple[TemplateSpec, ...]:
+    """Runtime edits overlay shipped descriptors without modifying tracked data.
+
+    Explicit staging directories remain isolated. Ordinary deployment resolves
+    the same persistent overlay used by world startup and preserves web edits.
+    """
+    if overrides_dir is None and directory == DIRECTORY and profiles_dir == PROFILES:
+        overrides_dir = Path(os.getenv('LAB_CHARACTER_OVERRIDES_DIR', str(ROOT / 'runtime/lab/character-overrides')))
+    files = {path.name: path for path in _descriptor_files(directory)}
+    override_profiles = None
+    if overrides_dir is not None:
+        require(not overrides_dir.is_symlink(), 'Invalid character override directory')
+    if overrides_dir is not None and overrides_dir.exists():
+        require(overrides_dir.is_dir() and not overrides_dir.is_symlink(), 'Invalid character override directory')
+        files.update((path.name, path) for path in _descriptor_files(overrides_dir / 'npc_templates'))
+        override_profiles = overrides_dir / 'npc_agents'
+        require(not override_profiles.is_symlink(), 'Invalid character override profile directory')
+        if override_profiles.exists():
+            require(override_profiles.is_dir() and not override_profiles.is_symlink(), 'Invalid character override profile directory')
     require(len(files) <= MAX_FILES, 'Character template catalog exceeds the reviewed population')
     population = population or full_population.Population.load()
     result, seen = [], set()
-    for path in files:
+    for path in (files[name] for name in sorted(files)):
         document = strict_document(path, 4096)
         spec = spec_from_document(document, population)
         require(path.name == f'{spec.spawn_id}.json' and spec.spawn_id not in seen,
                 'Character template filename/identity is not canonical')
-        card = strict_document(profiles_dir / path.name, 16384)
+        card_path = profiles_dir / path.name
+        if override_profiles is not None and (override_profiles / path.name).exists():
+            card_path = override_profiles / path.name
+        card = strict_document(card_path, 16384)
         require(isinstance(card, dict) and set(card) == {'agent_id', 'spawn_id', 'map_id', 'name', 'backstory', 'personality'} and
                 all(type(card[key]) is int for key in ('agent_id', 'spawn_id', 'map_id')) and
                 (card['agent_id'], card['spawn_id'], card['map_id'], card['name']) ==
@@ -422,12 +449,16 @@ def restore(settings, specs=None):
     return tuple(_spec(row) for row in installed)
 
 
-def apply(settings, specs=None):
+def apply(settings, specs=None, *, expected_current=None):
     settlement.ensure_world_offline()
     population = population_for_profile(settings.ai_profile) if settings.ai_profile in TEMPLATE_PROFILES else None
     specs = load_descriptors(population=population) if specs is None else tuple(specs)
     schema = _schema(settings)
     installed, sources, targets, spawns = _verified(settings, schema, allow_restored=True)
+    if expected_current is not None:
+        current = {row['spawn_id']: _spec(row) for row in installed}
+        require(all(current.get(spec.spawn_id) == spec for spec in expected_current),
+                'Character template differs from its approved deployment snapshot')
     if not specs and not installed: return ()
     require(settings.ai_profile in TEMPLATE_PROFILES, 'Native character templates require a reviewed character population')
     _query(settings, f'''CREATE TABLE IF NOT EXISTS world.{LEDGER} (

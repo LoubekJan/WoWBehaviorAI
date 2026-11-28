@@ -186,6 +186,8 @@ def config_overrides(settings: Settings, scope: single_return.Scope | hunt_popul
         "AIWorld.RemoteInferenceEnabled": "0",
         "AIWorld.NpcAgentEnabled": "0",
         "AIWorld.NpcAgentProfilesDirectory": '"/workspace/data/npc_agents"',
+        "AIWorld.CharacterOverridesDirectory": '"/runtime/characters"' if settings.ai_profile == 'living-v12' else '""',
+        "AIWorld.CharacterAppearanceReceiptFile": '"/runtime/logs/character-appearances.json"' if settings.ai_profile == 'living-v12' else '""',
         "AIWorld.NpcAgentDecisionIntervalMs": str(settings.npc_agents_decision_interval_ms),
         "AIWorld.NpcAgentMaxInFlight": str(settings.npc_agents_max_in_flight),
         "AIWorld.NpcAgentTimeoutMs": str(settings.npc_agents_timeout_ms),

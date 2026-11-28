@@ -1602,6 +1602,7 @@ void AIWorldMgr::Initialize(Trinity::Asio::IoContext& ioContext)
     // depend on an optional data-reconciliation feature flag.
     ApplyParticipationControlPolicy();
     InitializeNpcAgentTemplateAliases();
+    InitializeNpcAgentAppearances();
     InitializeNpcAgents();
 
     // Milestone 2.12F4B2 (STATIC review): gated behind
@@ -9298,6 +9299,7 @@ std::optional<AIRequest> AIWorldMgr::ProcessAgent(AgentId id)
 
     _registry.BindCreature(id, *creature);
 
+    UpdateNpcAgentAppearance(*record, *creature);
     return CaptureAgentContext(id, *record, *creature);
 }
 
@@ -9529,6 +9531,7 @@ void AIWorldMgr::RunDecisionScheduler()
 
         _registry.BindCreature(id, *creature);
 
+        UpdateNpcAgentAppearance(*record, *creature);
         std::vector<Player*> nearbyPlayers;
         creature->GetPlayerListInGrid(nearbyPlayers, _decisionNearbyPlayerRange);
         bool isNearby = !nearbyPlayers.empty();
@@ -11784,6 +11787,7 @@ void AIWorldMgr::UpdateNeeds()
 
         _registry.BindCreature(id, *creature);
 
+        UpdateNpcAgentAppearance(*record, *creature);
         NeedsUpdateContext context;
         context.Health = creature->GetHealth();
         context.MaxHealth = creature->GetMaxHealth();

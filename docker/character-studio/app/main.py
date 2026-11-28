@@ -1,4 +1,4 @@
-"""LAN character authoring: durable drafts and explicit runtime downloads only."""
+"""LAN authoring with durable drafts and explicit, saved-revision deployments."""
 from __future__ import annotations
 
 import base64
@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import zipfile
+from datetime import datetime, timezone
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -20,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
 from .catalog import CatalogStore
+from .deployment import DeploymentError, DeploymentQueue, read_json, snapshot_sha, utc_now
 from .models import (Appearance, Authoring, Card, DraftInput, DraftUpdate, FullGenerationInput, GeneratedCardProposal,
                      GenerationInput, GenerationModelChoice, TargetIdentity, default_appearance,
                      import_profile, native_profile, native_template, plain, strict_json, validate_appearance)
@@ -43,7 +45,9 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
                model_data_dir: Path | None = None, ai_url: str | None = None,
                ai_transport: httpx.AsyncBaseTransport | None = None, password: str | None = None,
                project_root: Path | None = None, population_profile: str | None = None,
-               target_registry: TargetRegistry | None = None) -> FastAPI:
+               target_registry: TargetRegistry | None = None,
+               deployment_request_dir: Path | None = None, deployment_status_dir: Path | None = None,
+               deployment_enabled: bool | None = None, overrides_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="AI World Character Studio", version="1.0.0")
     # Compose explicitly supplies /data. A host-side import/test must not try
     # to create a privileged filesystem-root directory on Linux CI runners.
@@ -61,6 +65,13 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
     app.state.population_profile = population_profile if population_profile is not None else os.getenv("LAB_AI_PROFILE", "")
     app.state.target_registry = target_registry
     app.state.csrf_secret = secrets.token_bytes(32)
+    app.state.overrides_dir = overrides_dir or (Path(os.environ['CHARACTER_STUDIO_OVERRIDES_DIR'])
+                                               if os.getenv('CHARACTER_STUDIO_OVERRIDES_DIR') else None)
+    app.state.deployments = DeploymentQueue(
+        deployment_request_dir or Path(os.getenv('CHARACTER_STUDIO_DEPLOY_REQUESTS_DIR', '/deploy-requests')),
+        deployment_status_dir or Path(os.getenv('CHARACTER_STUDIO_DEPLOY_STATUS_DIR', '/deploy-status')),
+        app.state.csrf_secret, deployment_enabled if deployment_enabled is not None
+        else os.getenv('CHARACTER_STUDIO_DEPLOY_ENABLED', '0') == '1')
     app.state.model_data_dir = model_data_dir or Path(os.getenv("CHARACTER_STUDIO_MODEL_DATA_DIR", "/model-data"))
     app.mount("/static", StaticFiles(directory=APP_DIR / "static", check_dir=False), name="static")
     if app.state.model_data_dir.is_dir():
@@ -130,6 +141,10 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
     @app.exception_handler(StoreError)
     async def store_error(_request, exc: StoreError):
         return JSONResponse({"detail": exc.message}, status_code=exc.status)
+
+    @app.exception_handler(DeploymentError)
+    async def deployment_error(_request, exc: DeploymentError):
+        return JSONResponse({'detail': exc.message}, status_code=exc.status)
 
     async def payload(request: Request, model=None):
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
@@ -207,9 +222,11 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
     async def catalog():
         snapshot = catalog_snapshot()
         result = snapshot.data
-        seeds = []
+        seeds_by_id = {}
         try:
             paths = sorted(app.state.source_dir.glob("*.json"))[:128]
+            if app.state.overrides_dir is not None:
+                paths += sorted((app.state.overrides_dir / 'npc_agents').glob('*.json'))[:128]
         except OSError:
             paths = []
         for path in paths:
@@ -219,25 +236,28 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
                 card = import_profile(strict_json(path.read_bytes()))
                 appearance = default_appearance(result, gender=1 if card.spawn_id == "901036" else 0)
                 origin = "default"
-                sidepath = app.state.appearance_dir / f"{card.spawn_id}.json"
-                try:
-                    if sidepath.is_file() and not sidepath.is_symlink() and sidepath.stat().st_size <= 8192:
-                        sidecar = strict_json(sidepath.read_bytes())
-                        if (isinstance(sidecar, dict) and set(sidecar) == {"schema_version", "spawn_id", "map_id", "appearance"}
-                                and type(sidecar["schema_version"]) is int and sidecar["schema_version"] == 1
-                                and type(sidecar["spawn_id"]) is int and sidecar["spawn_id"] == int(card.spawn_id)
-                                and type(sidecar["map_id"]) is int and sidecar["map_id"] == card.map_id):
-                            candidate = Appearance.model_validate(sidecar["appearance"])
-                            validate_appearance(candidate, result, equipment_keys=snapshot.equipment_keys)
-                            appearance = candidate
-                            origin = "source"
-                except (OSError, ValueError, UnicodeError, RecursionError):
-                    # A separate invalid appearance does not erase an otherwise
-                    # valid authored card from the draft creation picker.
-                    pass
-                seeds.append({"key": card.spawn_id, "card": card.model_dump(), "appearance": appearance.model_dump(), "appearance_source": origin})
+                sidepaths = [app.state.appearance_dir / f"{card.spawn_id}.json"]
+                if app.state.overrides_dir is not None:
+                    sidepaths.insert(0, app.state.overrides_dir / 'npc_appearances' / f'{card.spawn_id}.json')
+                for sidepath in sidepaths:
+                    try:
+                        if sidepath.is_file() and not sidepath.is_symlink() and sidepath.stat().st_size <= 8192:
+                            sidecar = strict_json(sidepath.read_bytes())
+                            if (isinstance(sidecar, dict) and set(sidecar) == {"schema_version", "spawn_id", "map_id", "appearance"}
+                                    and type(sidecar["schema_version"]) is int and sidecar["schema_version"] == 1
+                                    and type(sidecar["spawn_id"]) is int and sidecar["spawn_id"] == int(card.spawn_id)
+                                    and type(sidecar["map_id"]) is int and sidecar["map_id"] == card.map_id):
+                                candidate = Appearance.model_validate(sidecar["appearance"])
+                                validate_appearance(candidate, result, equipment_keys=snapshot.equipment_keys)
+                                appearance = candidate
+                                origin = "source"
+                                break
+                    except (OSError, ValueError, UnicodeError, RecursionError):
+                        continue
+                seeds_by_id[card.spawn_id] = {"key": card.spawn_id, "card": card.model_dump(), "appearance": appearance.model_dump(), "appearance_source": origin}
             except (OSError, ValueError, UnicodeError, RecursionError):
                 continue
+        seeds = list(seeds_by_id.values())
         available = False
         if app.state.ai_url:
             try:
@@ -259,7 +279,9 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
         return {**result, "source_profiles": seeds, "targets": target_rows, "target_registry": registry.metadata(),
                 "limits": {"name_characters": 32, "name_utf8_bytes": 80,
                 "backstory_utf8_bytes": 8192, "personality_utf8_bytes": 2048, "native_profile_bytes": 16384, "max_characters": DraftStore.MAX_DRAFTS},
-                "model": {"available": available}, "preview": {"available": (app.state.model_data_dir / "manifest.json").is_file()}}
+                "model": {"available": available},
+                "appearance_supported": registry.profile not in ('residents-v10', 'residents-v11', 'living-v11'),
+                "preview": {"available": (app.state.model_data_dir / "manifest.json").is_file()}}
 
     @app.post("/api/validate-target")
     async def validate_target(request: Request):
@@ -330,7 +352,7 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
     @app.get("/api/characters/{character_id}/appearance")
     def appearance_export(character_id: str):
         _doc, profile, appearance = exports(character_id)
-        if targets().profile in ("residents-v10", "residents-v11", "living-v11", "living-v12"):
+        if targets().profile in ("residents-v10", "residents-v11", "living-v11"):
             raise HTTPException(422, "Obyvatelé používají původní herní vzhled. Návrh vzhledu lze uložit v draftu; tento profil jej do hry nenasazuje.")
         return attachment(appearance, f"{profile['spawn_id']}.json")
 
@@ -344,7 +366,7 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
     def bundle_export(character_id: str):
         doc, profile, appearance = exports(character_id)
         population_profile = targets().profile
-        resident = population_profile in ("residents-v10", "residents-v11", "living-v11", "living-v12")
+        resident = population_profile in ("residents-v10", "residents-v11", "living-v11")
         template = template_export_value(doc) if population_profile in ("full-v8", "residents-v10", "residents-v11", "living-v11", "living-v12") else None
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
@@ -372,6 +394,81 @@ def create_app(*, data_dir: Path | None = None, catalog_path: Path | None = None
                 "Editor nic automaticky nemění v běžícím světě. Uchovejte charakterový draft pro další úpravy.\n")
         return Response(archive.getvalue(), media_type="application/zip",
                         headers={"Content-Disposition": f'attachment; filename="character-{profile["spawn_id"]}.zip"'})
+
+    def deployment_snapshot(character_id, revision):
+        if type(revision) is not int or not 1 <= revision < 2**63:
+            raise DeploymentError(422, 'Chybí platná uložená revize postavy.')
+        doc, profile, appearance = exports(character_id)
+        if doc['revision'] != revision:
+            raise DeploymentError(409, 'Postava se změnila. Načtěte uloženou verzi a otevřete nový náhled nasazení.')
+        registry = targets()
+        if registry.profile != 'living-v12':
+            raise DeploymentError(422, 'Přímé nasazování podporuje aktivní svět living-v12.')
+        template = template_export_value(doc)
+        digest = snapshot_sha(profile, doc['authoring'], appearance['appearance'])
+        return doc, profile, appearance, template, digest
+
+    @app.get('/api/deployment')
+    def deployment_capabilities():
+        return app.state.deployments.capabilities(targets().profile)
+
+    @app.get('/api/characters/{character_id}/deployment')
+    def character_deployment(character_id: str):
+        app.state.store.get(identity(character_id))
+        return {**app.state.deployments.capabilities(targets().profile),
+                'latest': app.state.deployments.latest(character_id)}
+
+    @app.get('/api/deployments/{job_id}')
+    def deployment_status(job_id: str):
+        return app.state.deployments.get(job_id)
+
+    @app.post('/api/characters/{character_id}/deployment-preview')
+    async def deployment_preview(character_id: str, request: Request):
+        raw = await payload(request)
+        if not isinstance(raw, dict) or set(raw) != {'revision'}:
+            raise DeploymentError(422, 'Náhled vyžaduje právě uloženou revizi postavy.')
+        app.state.deployments.require_available(targets().profile)
+        doc, profile, sidecar, template, digest = deployment_snapshot(character_id, raw['revision'])
+        proof, confirmation = app.state.deployments.confirmation(character_id, doc['revision'], digest, targets().profile)
+        replaces_name = ''
+        roots = ([app.state.overrides_dir / 'npc_agents'] if app.state.overrides_dir is not None else []) + [app.state.source_dir]
+        for root in roots:
+            try:
+                candidate = import_profile(read_json(root / f'{profile["spawn_id"]}.json', 16384))
+                if (candidate.spawn_id, candidate.map_id) == (str(profile['spawn_id']), profile['map_id']):
+                    replaces_name = candidate.name
+                    break
+            except (OSError, ValueError, UnicodeError, RecursionError):
+                continue
+        return {'id': proof['id'], 'character_id': character_id, 'revision': doc['revision'],
+                'draft_sha256': digest, 'confirmation': confirmation, 'profile': targets().profile,
+                'spawn_id': str(profile['spawn_id']), 'map_id': profile['map_id'], 'name': profile['name'],
+                'title': template['title'], 'appearance': sidecar['appearance'], 'replaces_name': replaces_name,
+                'requires_restart': True, 'llm_enabled': False,
+                'expires_at': datetime.fromtimestamp(proof['expires'], timezone.utc).isoformat()}
+
+    @app.post('/api/characters/{character_id}/deploy', status_code=202)
+    async def deploy_character(character_id: str, request: Request):
+        raw = await payload(request)
+        if (not isinstance(raw, dict) or set(raw) != {'id', 'revision', 'draft_sha256', 'confirmation'}
+                or not all(isinstance(raw[key], str) for key in ('id', 'draft_sha256', 'confirmation'))):
+            raise DeploymentError(422, 'Nasazení vyžaduje nezměněný potvrzený náhled.')
+        doc, profile, sidecar, _template, digest = deployment_snapshot(character_id, raw['revision'])
+        registry = targets()
+        app.state.deployments.verify_confirmation(raw['confirmation'], character_id, doc['revision'],
+                                                 digest, registry.profile, raw['id'])
+        if raw['draft_sha256'] != digest:
+            raise DeploymentError(409, 'Obsah postavy se změnil. Otevřete nový náhled nasazení.')
+        latest = app.state.deployments.latest(character_id)
+        if latest and latest['state'] in ('queued', 'validating', 'stopping', 'installing', 'starting') and latest['id'] != raw['id']:
+            raise DeploymentError(409, 'Pro tuto postavu již probíhá nasazení. Počkejte na jeho dokončení.')
+        manifest = {'schema_version': 1, 'id': raw['id'], 'character_id': character_id,
+                    'revision': doc['revision'], 'profile': registry.profile, 'created_at': utc_now(),
+                    'card': profile, 'authoring': doc['authoring'], 'appearance': sidecar['appearance'],
+                    'draft_sha256': digest}
+        # The web process can only enqueue this bounded snapshot. The host
+        # worker independently revalidates it before any Docker/SQL operation.
+        return app.state.deployments.enqueue(manifest)
 
     @app.get("/api/generation-models")
     async def generation_models():

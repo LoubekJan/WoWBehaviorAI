@@ -65,7 +65,7 @@ public:
     // filenames and runtime-eligible identities enter the resulting catalog.
     using RuntimeValidator = std::function<char const*(NpcAgentProfile const&)>;
     NpcAgentCatalogIssues LoadRuntime(std::string const& directory, RuntimeValidator const& validator = {},
-        std::size_t maxAccepted = MaxProfiles);
+        std::size_t maxAccepted = MaxProfiles, std::string const& overridesDirectory = {});
     NpcAgentProfile const* Get(AgentId id) const;
     std::size_t Size() const { return _profiles.size(); }
     std::string const& GetLastError() const { return _lastError; }

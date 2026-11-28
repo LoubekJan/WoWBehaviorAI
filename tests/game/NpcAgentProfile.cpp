@@ -54,6 +54,39 @@ namespace
     };
 }
 
+TEST_CASE("Optional character profile overrides replace only a validated existing slot", "[AIWorld][NpcAgent][Import]")
+{
+    ProfileDirectory directory;
+    REQUIRE(directory.Created);
+    REQUIRE(std::filesystem::create_directory(directory.Path / "base"));
+    REQUIRE(std::filesystem::create_directory(directory.Path / "overrides"));
+    directory.Write("base/901035.json", ProfileJson(901035, 725));
+    directory.Write("overrides/901035.json",
+        R"({"agent_id":901035,"map_id":725,"spawn_id":901035,"name":"Updated","backstory":"B","personality":"P"})");
+    directory.Write("overrides/901036.json", ProfileJson(901036, 725));
+    NpcAgentProfileCatalog profiles;
+    auto issues = profiles.LoadRuntime((directory.Path / "base").string(), {}, 1, (directory.Path / "overrides").string());
+    REQUIRE(profiles.Size() == 1);
+    REQUIRE(profiles.Get(AgentId{901035}));
+    CHECK(profiles.Get(AgentId{901035})->Name == "Updated");
+    CHECK_FALSE(profiles.Get(AgentId{901036}));
+    REQUIRE(issues.size() == 1);
+    CHECK(issues.front().Identity == 901036);
+
+    directory.Write("overrides/901035.json", "{malformed}");
+    issues = profiles.LoadRuntime((directory.Path / "base").string(), {}, 1, (directory.Path / "overrides").string());
+    REQUIRE(profiles.Get(AgentId{901035}));
+    CHECK(profiles.Get(AgentId{901035})->Name == "Matej");
+    CHECK(issues.size() == 2);
+
+    directory.Write("overrides/901035.json", ProfileJson(901035, 0));
+    issues = profiles.LoadRuntime((directory.Path / "base").string(), [](NpcAgentProfile const& profile) -> char const*
+        { return profile.MapId == 725 ? nullptr : "profile map mismatch"; }, 1, (directory.Path / "overrides").string());
+    REQUIRE(profiles.Get(AgentId{901035}));
+    CHECK(profiles.Get(AgentId{901035})->MapId == 725);
+    CHECK(issues.size() == 2);
+}
+
 TEST_CASE("NPC profiles require exact individual identity and six schema fields", "[AIWorld][NpcAgent]")
 {
     NpcAgentProfile profile;

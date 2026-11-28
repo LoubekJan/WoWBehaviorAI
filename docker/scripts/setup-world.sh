@@ -5,6 +5,7 @@ set -euo pipefail
 env_file="${WORLD_ENV_FILE:-.env}"
 test -f "$env_file"
 mkdir -p runtime/lab/receipts runtime/lab/logs/auth
+mkdir -p runtime/lab/character-overrides runtime/lab/character-deploy/requests runtime/lab/character-deploy/status
 exec 9>runtime/lab/deploy.lock
 flock -x 9
 compose=(docker compose --env-file "$env_file" -f compose.yml)

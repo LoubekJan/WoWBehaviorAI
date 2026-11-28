@@ -1,5 +1,75 @@
 # Ateliér postav
 
+## Přímé nasazení celé postavy do hry
+
+V aktivním profilu `living-v12` lze uloženou kartu nasadit tlačítkem
+**Nasadit na server** u hlavičky nebo v části Export. Nasazuje se jméno,
+povolání jako podtitul, charakterová karta, humanoidní podoba i všech 14 pozic
+oblečení a výbavy. Výbava určuje vzhled; herní schopnosti, statistiky, frakci,
+domov a současné role AI World zachovává stávající serverová konfigurace.
+
+1. Upravte kartu a v části Export vyberte existující NPC z ověřených 45
+   obyvatel `902000–902044`. Nasazení neregistruje nové spawn pozice.
+2. Zvolte **Uložit postavu**. Neuložené změny nelze nasadit.
+3. Zvolte **Nasadit na server** a zkontrolujte uloženou revizi, nahrazované
+   NPC, jméno, vzhled a výbavu. Náhled platí pět minut a změna karty jej zruší.
+4. Potvrďte **Nasadit postavu a restartovat svět**. Restart odpojí hráče
+   a obnoví výchozí runtime stav potřeb a rozpracovaných akcí. Přihlašovací
+   službu, účty a uložené hráčské postavy tato úloha nemění.
+5. Sledujte stav u postavy; načte se i po obnovení stránky. Po stavu
+   **Nasazeno** se znovu přihlaste do WoW kvůli novému vzhledu a jménu.
+
+Vlastní vzhled se načítá nezávisle na LLM controlleru. Nasazení nezapíná LLM:
+v dnešním `living-v12` pokračují deterministické role AI World a charakterová
+karta je připravená pro případné samostatné zapnutí LLM. Krátkodobá paměť a
+potřeby se při restartu zatím neukládají, podle zvoleného směru vývoje.
+
+Web připraví podepsaný náhled nad uloženou revizí a může pouze zapsat
+omezený JSON požadavek. Nemá Docker socket ani hesla databáze. Samostatný
+hostitelský worker pod společným `runtime/lab/deploy.lock` znovu ověří
+snapshot, katalog klienta, populaci, vlastnictví SQL šablony a nativní podporu.
+Zastaví jen worldserver, aplikuje vybranou soukromou šablonu a ověří obnovený
+svět. Nativní JSON receipt po startu musí potvrdit přesnou podobu a všechny
+sloty výbavy vybrané postavy; samotný zdravý kontejner k úspěchu nestačí.
+Při chybě obnoví předchozí šablonu a soubory; přerušená obnova má
+přednost před dalšími úlohami. Veřejný stav neobsahuje SQL, klíče ani obsah
+privátního provozního žurnálu.
+
+Nasazené karty, vzhledy a šablony žijí v
+`runtime/lab/character-overrides/{npc_agents,npc_appearances,npc_templates}`.
+Tato vrstva má přednost před základními `data/` soubory a další CI nasazení
+ji zachová. Editovatelné drafty zůstávají v původním SQLite volume. Privátní
+zálohy a žurnály úloh jsou v `runtime/lab/character-deploy/jobs/`.
+
+### Jednorázové zprovoznění workeru
+
+Nejdříve nasaďte tuto verzi nativního serveru a Studio image standardním CI.
+Na Linux hostu z kořene kanonického checkoutu spusťte:
+
+```sh
+sudo python3 tools/realm_lab/install_studio_deployer.py
+```
+
+Instalátor připraví úzkou službu `wow-character-deployer.service`. V privátním
+`.env` nastavte `CHARACTER_STUDIO_DEPLOY_ENABLED=1` a obnovte pouze web:
+
+```sh
+docker compose --env-file .env -f compose.yml up -d --no-deps character-studio
+sudo systemctl status wow-character-deployer.service
+```
+
+Výchozí hodnota v příkladu `.env` je 0. Ani zapnutý web nepovolí nasazení
+bez čerstvého heartbeat workeru, správného profilu a ověřené nativní podpory.
+Worker mezi dokončenými transakcemi načte vlastní aktualizovaný kód, takže
+CI nepotřebuje právo restartovat systemd službu. Pro diagnostiku bez změny
+herního světa existuje `sudo python3 tools/realm_lab/studio_deploy.py --once --dry-run`;
+tento režim úmyslně nepovoluje ostré nasazování v UI.
+
+API: `GET /api/deployment`, `GET /api/characters/{id}/deployment`,
+`POST /api/characters/{id}/deployment-preview`, `POST /api/characters/{id}/deploy`
+a `GET /api/deployments/{job_id}`. POSTy používají stejnou ochranu relace a CSRF
+jako ukládání; potvrzení je navíc svázané s konkrétním ID, revizí a SHA snapshotu.
+
 ## Generátor celé charakterové karty
 
 Tlačítko **Navrhnout celou kartu s AI** u hlavičky postavy i v části Příběh
@@ -57,11 +127,11 @@ Profil `living-v12` nabízí stejných 45 současných postav a jejich vlastní 
 NPC. Karty, příběhy, uložené návrhy vzhledu, jména i revize se při přechodu zachovají. Opakované
 doplnění návrhů nevytváří další kopie již existujících postav.
 
-Export obsahuje přesnou charakterovou kartu, předpis vlastní herní šablony a editovatelnou zálohu
-návrhu. Deset Defias zachovává zdroj 38 a ostatních 35 obyvatel zdroj 11328. Herní vzhled zůstává
-původní; úprava humanoida je uložitelný návrh a tento balíček ji do hry neinstaluje. Samostatný
-export vzhledu vrací srozumitelné vysvětlení. ZIP také výslovně uvádí, že LLM řízení vyžaduje
-samostatné zapnutí.
+Export obsahuje přesnou charakterovou kartu, vlastní vzhled, předpis herní šablony
+a editovatelnou zálohu návrhu. Deset Defias zachovává zdroj 38 a ostatních 35
+obyvatel zdroj 11328. Samostatný export vzhledu i celý ZIP lze použít pro řízené
+nasazení; přímé tlačítko vyřídí tentýž vybraný cíl bez ručního přenosu souborů.
+LLM řízení vyžaduje samostatné zapnutí.
 
 Řízený profil zachovává všech 45 jmen, šablon, karet a uložených návrhů. [Aktuální provozní doklad](../data/realm_lab/aiworldlab/preview-v12/transit-activation.json)
 potvrzuje 45 živých řízených NPC a nové používání tranzitních tras přes most. Přesuny domovů ani
@@ -190,9 +260,9 @@ odmítne místo přepsání novější verze.
 
 Existující šestipolový formát charakterové karty zůstává beze změn. Vzhled je
 samostatný volitelný soubor; prázdný adresář nepřepisuje původní modely NPC.
-Server kontroluje skutečné DBC, shodu identity a mapy i sloty vybavení. Načítá
-jen vzhledy existujících NPC zapnutých pro LLM. Současný controller má nadále
-svůj původní limit 16 současně registrovaných LLM profilů.
+Server kontroluje skutečné DBC, shodu identity a mapy i sloty vybavení. Vzhledy
+existujících scoped NPC se ověřují nezávisle na LLM, s vlastním limitem 128.
+LLM controller si ponechává původní limit 16 současně registrovaných profilů.
 
 Editor ověřuje cíl proti čtenému, hashově kontrolovanému populačnímu profilu
 `consumers-v8`, `raids-v8`, `fields-v8`, `defias-v8` nebo `full-v8`. Před stažením server kontrolu

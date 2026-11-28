@@ -39,7 +39,10 @@ class LivingV12StudioTests(unittest.TestCase):
                     self.assertEqual(template.status_code,200,template.text)
                     self.assertEqual(template.json()['entry'],9810000+spawn-902000)
                     self.assertEqual(template.json()['base_entry'],38 if spawn>=902035 else 11328)
-                    self.assertEqual(client.get(path+'/appearance').status_code,422)
+                    appearance=client.get(path+'/appearance')
+                    self.assertEqual(appearance.status_code,200,appearance.text)
+                    self.assertEqual(appearance.json()['spawn_id'],spawn)
+                    self.assertEqual(appearance.json()['appearance'],saved.json()['appearance'])
 
     def test_living_v11_to_v12_seed_changes_no_draft_card_or_appearance(self):
         with tempfile.TemporaryDirectory() as folder:

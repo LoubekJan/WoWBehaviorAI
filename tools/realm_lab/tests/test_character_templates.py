@@ -19,6 +19,27 @@ def document(spawn=901014, name='Šaša', title='Obyvatelka'):
 
 
 class CharacterTemplateTests(unittest.TestCase):
+    def test_persistent_override_replaces_descriptor_and_prefers_matching_card_without_changing_base(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profiles, descriptors, overrides = root/'profiles', root/'templates', root/'overrides'
+            for path in (profiles, descriptors, overrides/'npc_agents', overrides/'npc_templates'):
+                path.mkdir(parents=True, exist_ok=True)
+            source = document()
+            card = dict(agent_id=901014, spawn_id=901014, map_id=725, name='Šaša', backstory='Příběh', personality='Osobnost')
+            (profiles/'901014.json').write_text(json.dumps(card), encoding='utf-8')
+            (descriptors/'901014.json').write_text(json.dumps(source), encoding='utf-8')
+            changed = {**source, 'name': 'Nela', 'title': 'Krejčí'}
+            (overrides/'npc_templates/901014.json').write_text(json.dumps(changed), encoding='utf-8')
+            (overrides/'npc_agents/901014.json').write_text(json.dumps({**card, 'name': 'Nela'}), encoding='utf-8')
+            result = templates.load_descriptors(descriptors, profiles, overrides_dir=overrides)
+            self.assertEqual(result[0].document(), changed)
+            self.assertEqual(json.loads((descriptors/'901014.json').read_text(encoding='utf-8')), source)
+            self.assertEqual(templates.load_descriptors(descriptors, profiles)[0].document(), source)
+            (overrides/'npc_agents/901014.json').unlink()
+            with self.assertRaises(templates.ProfileError):
+                templates.load_descriptors(descriptors, profiles, overrides_dir=overrides)
+
     def test_resident_templates_have_distinct_entries_and_cannot_adopt_legacy_spawns(self):
         actors = tuple(SimpleNamespace(spawn_id=spawn, entry=11328) for spawn in range(902000, 902022))
         population = SimpleNamespace(profile='residents-v10', settlement=SimpleNamespace(actors=actors))
@@ -74,6 +95,18 @@ class CharacterTemplateTests(unittest.TestCase):
         self.assertEqual(actual['children']['npc_vendor'][0], dict(entry=9800014, item=123, maxcount=2))
         self.assertEqual(actual['children']['creature_template_locale'][0]['Name'], 'Šaša')
         self.assertEqual(actual['children']['entry_conditions_group'][0]['SourceGroup'], 9800014)
+
+    def test_apply_refuses_a_changed_approved_snapshot_before_any_database_mutation(self):
+        spec = templates.spec_from_document(document())
+        settings = SimpleNamespace(ai_profile='full-v8')
+        installed = {**spec.document(), 'name': 'Mezitím upravená'}
+        with patch.object(templates.settlement, 'ensure_world_offline'), \
+             patch.object(templates, '_schema', return_value={}), \
+             patch.object(templates, '_verified', return_value=([installed], {}, {}, {})), \
+             patch.object(templates, '_query') as query:
+            with self.assertRaises(templates.ProfileError):
+                templates.apply(settings, (spec,), expected_current=(spec,))
+        query.assert_not_called()
 
     def test_normalization_is_binding_specific_and_does_not_mutate_database_readback(self):
         spec = templates.spec_from_document(document())

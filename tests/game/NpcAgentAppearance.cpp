@@ -175,3 +175,187 @@ TEST_CASE("Runtime look validation isolates native data or map failures without 
     CHECK(looks.LoadRuntime((directory.Path / "absent").string()).empty());
     CHECK(looks.Size() == 0);
 }
+
+TEST_CASE("Authored appearance binding needs scoped native ownership without an LLM profile", "[AIWorld][NpcAgent][Appearance][Binding]")
+{
+    NpcAgentAppearance appearance;
+    REQUIRE(ParseNpcAgentAppearance(AppearanceJson(902000), appearance));
+    // No profile catalog or LLM enablement participates in this boundary.
+    NpcAgentAppearanceBinding binding{902000, 725, 902000, true, true, true, true};
+    CHECK_FALSE(NpcAgentAppearanceBindingFailure(appearance, &binding));
+    CHECK(NpcAgentAppearanceBindingFailure(appearance, nullptr));
+    for (auto member : {&NpcAgentAppearanceBinding::Controlled, &NpcAgentAppearanceBinding::InMembership,
+        &NpcAgentAppearanceBinding::Participating, &NpcAgentAppearanceBinding::NativeSpawnMatches})
+    {
+        auto invalid = binding;
+        invalid.*member = false;
+        CHECK(NpcAgentAppearanceBindingFailure(appearance, &invalid));
+    }
+    auto invalid = binding;
+    invalid.AgentId = 902001;
+    CHECK(NpcAgentAppearanceBindingFailure(appearance, &invalid));
+    invalid = binding; invalid.SpawnId = 902001;
+    CHECK(NpcAgentAppearanceBindingFailure(appearance, &invalid));
+    invalid = binding; invalid.MapId = 0;
+    CHECK(NpcAgentAppearanceBindingFailure(appearance, &invalid));
+}
+
+TEST_CASE("Visual catalog covers all forty five living residents without consuming LLM slots", "[AIWorld][NpcAgent][Appearance][Import]")
+{
+    AppearanceDirectory directory;
+    REQUIRE(directory.Created);
+    for (uint64 spawn = 902000; spawn < 902045; ++spawn)
+        directory.Write(std::to_string(spawn) + ".json", AppearanceJson(spawn));
+    NpcAgentAppearanceCatalog looks;
+    auto issues = looks.LoadRuntime(directory.Path.string(), [](NpcAgentAppearance const& appearance)
+    {
+        NpcAgentAppearanceBinding binding{appearance.SpawnId, 725, appearance.SpawnId, true, true, true, true};
+        return NpcAgentAppearanceBindingFailure(appearance, &binding);
+    });
+    CHECK(issues.empty());
+    CHECK(looks.Size() == 45);
+    CHECK(looks.Get(902044));
+}
+
+TEST_CASE("Valid visual overrides win per spawn while bad native or target overrides preserve the base", "[AIWorld][NpcAgent][Appearance][Import]")
+{
+    AppearanceDirectory directory;
+    REQUIRE(directory.Created);
+    REQUIRE(std::filesystem::create_directory(directory.Path / "base"));
+    REQUIRE(std::filesystem::create_directory(directory.Path / "overrides"));
+    for (uint64 spawn = 902000; spawn < 902004; ++spawn)
+        directory.Write("base/" + std::to_string(spawn) + ".json", AppearanceJson(spawn));
+    directory.Write("overrides/902000.json", Replace(AppearanceJson(902000), "\"face\":3", "\"face\":4"));
+    directory.Write("overrides/902001.json", "{malformed}");
+    directory.Write("overrides/902002.json", Replace(AppearanceJson(902002), "\"face\":3", "\"face\":255"));
+    directory.Write("overrides/902003.json", Replace(AppearanceJson(902003), "\"map_id\":725", "\"map_id\":0"));
+    directory.Write("overrides/999999.json", AppearanceJson(999999));
+    NpcAgentAppearanceCatalog looks;
+    auto validator = [](NpcAgentAppearance const& appearance) -> char const*
+    {
+        if (appearance.SpawnId < 902000 || appearance.SpawnId >= 902045) return "agent not registered";
+        NpcAgentAppearanceBinding binding{appearance.SpawnId, 725, appearance.SpawnId, true, true, true, true};
+        if (auto const* failure = NpcAgentAppearanceBindingFailure(appearance, &binding)) return failure;
+        return appearance.Face == 255 ? "invalid native appearance" : nullptr;
+    };
+    auto issues = looks.LoadRuntime((directory.Path / "base").string(), validator, (directory.Path / "overrides").string());
+    REQUIRE(looks.Size() == 4);
+    CHECK(issues.size() == 4);
+    CHECK(looks.Get(902000)->Face == 4);
+    for (uint64 spawn = 902001; spawn < 902004; ++spawn)
+        CHECK(looks.Get(spawn)->Face == 3);
+    CHECK_FALSE(looks.Get(999999));
+}
+
+TEST_CASE("Visual overrides can replace a full bounded catalog but cannot grow past its capacity", "[AIWorld][NpcAgent][Appearance][Import]")
+{
+    AppearanceDirectory directory;
+    REQUIRE(directory.Created);
+    REQUIRE(std::filesystem::create_directory(directory.Path / "base"));
+    REQUIRE(std::filesystem::create_directory(directory.Path / "overrides"));
+    for (uint64 index = 0; index < NpcAgentAppearanceCatalog::MaxAppearances; ++index)
+        directory.Write("base/" + std::to_string(902000 + index) + ".json", AppearanceJson(902000 + index));
+    directory.Write("overrides/902000.json", Replace(AppearanceJson(902000), "\"face\":3", "\"face\":4"));
+    directory.Write("overrides/999999.json", AppearanceJson(999999));
+    NpcAgentAppearanceCatalog looks;
+    auto issues = looks.LoadRuntime((directory.Path / "base").string(), {}, (directory.Path / "overrides").string());
+    CHECK(looks.Size() == NpcAgentAppearanceCatalog::MaxAppearances);
+    CHECK(looks.Get(902000)->Face == 4);
+    CHECK_FALSE(looks.Get(999999));
+    REQUIRE(issues.size() == 1);
+    CHECK(issues.front().Identity == 999999);
+}
+
+TEST_CASE("Actual native visual fields detect same GUID respawn resets and emptied weapon slots", "[AIWorld][NpcAgent][Appearance][Lifecycle]")
+{
+    NpcAgentAppearance appearance;
+    REQUIRE(ParseNpcAgentAppearance(AppearanceJson(902000,
+        R"([{"slot":"main_hand","item_id":25,"display_id":1542}])"), appearance));
+    NpcAgentAppearanceVisualState current{1, 0, 49, 49, true, {25, 0, 0}};
+    CHECK(NpcAgentAppearanceMatches(appearance, 49, current));
+    auto reset = current;
+    reset.DisplayId = 123;
+    CHECK_FALSE(NpcAgentAppearanceMatches(appearance, 49, reset));
+    reset = current; reset.NativeDisplayId = 123;
+    CHECK_FALSE(NpcAgentAppearanceMatches(appearance, 49, reset));
+    reset = current; reset.MirrorImage = false;
+    CHECK_FALSE(NpcAgentAppearanceMatches(appearance, 49, reset));
+    reset = current; reset.Weapons[0] = 0;
+    CHECK_FALSE(NpcAgentAppearanceMatches(appearance, 49, reset));
+    reset = current; reset.Weapons[1] = 25;
+    CHECK_FALSE(NpcAgentAppearanceMatches(appearance, 49, reset));
+    reset = current; reset.Gender = 1;
+    CHECK_FALSE(NpcAgentAppearanceMatches(appearance, 49, reset));
+    reset = current; reset.Race = 2;
+    CHECK_FALSE(NpcAgentAppearanceMatches(appearance, 49, reset));
+    CHECK_FALSE(NpcAgentAppearanceMatches(appearance, 0, current));
+}
+
+TEST_CASE("Native acceptance receipt roundtrips exact humanoid fields and all fourteen equipment slots", "[AIWorld][NpcAgent][Appearance][Receipt]")
+{
+    NpcAgentAppearanceCatalog catalog;
+    CHECK(BuildNpcAgentAppearanceReceipt(catalog) == "{\"schema_version\":1,\"appearances\":[]}\n");
+    AppearanceDirectory directory;
+    REQUIRE(directory.Created);
+    std::array<std::string_view, 14> slots{"head", "shoulder", "shirt", "chest", "waist", "legs", "feet",
+        "wrist", "hands", "back", "tabard", "main_hand", "off_hand", "ranged"};
+    std::string gear = "[";
+    for (std::size_t index = 0; index < slots.size(); ++index)
+    {
+        if (index) gear += ',';
+        gear += "{\"slot\":\"" + std::string(slots[index]) + "\",\"item_id\":" + std::to_string(100 + index)
+            + ",\"display_id\":" + std::to_string(500 + index) + '}';
+    }
+    gear += ']';
+    auto source = Replace(Replace(AppearanceJson(std::numeric_limits<uint64>::max(), gear),
+        "\"race\":1", "\"race\":11"), "\"gender\":0", "\"gender\":1");
+    directory.Write(std::to_string(std::numeric_limits<uint64>::max()) + ".json", source);
+    REQUIRE(catalog.LoadRuntime(directory.Path.string()).empty());
+    auto receipt = BuildNpcAgentAppearanceReceipt(catalog);
+    std::string prefix = "{\"schema_version\":1,\"appearances\":[", suffix = "]}\n";
+    REQUIRE(receipt.substr(0, prefix.size()) == prefix);
+    REQUIRE(receipt.substr(receipt.size() - suffix.size()) == suffix);
+    NpcAgentAppearance parsed;
+    REQUIRE(ParseNpcAgentAppearance(receipt.substr(prefix.size(), receipt.size() - prefix.size() - suffix.size()), parsed));
+    CHECK(parsed.SpawnId == std::numeric_limits<uint64>::max());
+    CHECK(parsed.MapId == 725);
+    CHECK(parsed.Race == 11);
+    CHECK(parsed.Gender == 1);
+    CHECK(parsed.Class == 1);
+    CHECK(parsed.Skin == 2);
+    CHECK(parsed.Face == 3);
+    CHECK(parsed.HairStyle == 4);
+    CHECK(parsed.HairColor == 5);
+    CHECK(parsed.FacialHair == 6);
+    for (std::size_t index = 0; index < slots.size(); ++index)
+    {
+        CHECK(parsed.Equipment[index].ItemId == 100 + index);
+        CHECK(parsed.Equipment[index].DisplayId == 500 + index);
+    }
+    CHECK(receipt.find("backstory") == std::string::npos);
+    CHECK(receipt.find("personality") == std::string::npos);
+}
+
+TEST_CASE("Acceptance receipt omits native-rejected overrides and absent equipment", "[AIWorld][NpcAgent][Appearance][Receipt]")
+{
+    AppearanceDirectory directory;
+    REQUIRE(directory.Created);
+    REQUIRE(std::filesystem::create_directory(directory.Path / "base"));
+    REQUIRE(std::filesystem::create_directory(directory.Path / "overrides"));
+    directory.Write("base/902000.json", AppearanceJson(902000));
+    directory.Write("overrides/902000.json", Replace(AppearanceJson(902000), "\"face\":3", "\"face\":255"));
+    directory.Write("overrides/902001.json", AppearanceJson(902001));
+    NpcAgentAppearanceCatalog catalog;
+    auto issues = catalog.LoadRuntime((directory.Path / "base").string(), [](NpcAgentAppearance const& appearance) -> char const*
+    {
+        if (appearance.SpawnId != 902000) return "agent is not registered";
+        return appearance.Face == 255 ? "invalid native appearance" : nullptr;
+    }, (directory.Path / "overrides").string());
+    REQUIRE(issues.size() == 2);
+    REQUIRE(catalog.Size() == 1);
+    auto receipt = BuildNpcAgentAppearanceReceipt(catalog);
+    CHECK(receipt.find("902001") == std::string::npos);
+    CHECK(receipt.find("255") == std::string::npos);
+    CHECK(receipt.find("\"equipment\":[]") != std::string::npos);
+    CHECK(receipt.find(AppearanceJson(902000)) != std::string::npos);
+}
