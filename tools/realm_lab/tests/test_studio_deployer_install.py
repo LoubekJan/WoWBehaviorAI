@@ -1,5 +1,5 @@
 """Systemd uses a literal WorkingDirectory but word lists for command/paths."""
-from pathlib import Path
+from pathlib import PurePosixPath as Path
 import unittest
 
 from tools.realm_lab.install_studio_deployer import render_unit
