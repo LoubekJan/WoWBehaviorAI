@@ -5,9 +5,10 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 import uuid
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 from tools.realm_lab import studio_deploy as deploy
 
@@ -41,6 +42,7 @@ class Backend:
         self.calls = []
         self.fail = None
         self.crash = False
+        self.npc_agents_enabled = False
 
     def capabilities(self):
         self.calls.append('capabilities')
@@ -161,6 +163,50 @@ class StudioDeployTests(unittest.TestCase):
         self.worker.process(path)
         self.assertEqual(self.backend.calls, ['validate'])
         self.assertEqual(json.loads((self.worker.queue/'status'/path.name).read_bytes())['state'], 'failed')
+
+    def test_17th_llm_card_is_refused_before_stop_but_cosmetic_deployment_is_allowed(self):
+        directory = self.worker.overrides/'npc_agents'
+        directory.mkdir(parents=True)
+        for identity in range(902001, 902017):
+            (directory/f'{identity}.json').write_text('{}', encoding='utf-8')
+        self.backend.npc_agents_enabled = True
+        self.worker.process(self.path)
+        self.assertEqual(self.status()['state'], 'failed')
+        self.assertNotIn('stop', self.backend.calls)
+        self.backend.npc_agents_enabled = False
+        # A fresh reviewed job may still change appearance with LLM disabled.
+        value = {**self.job, 'id': str(uuid.uuid4())}
+        path = self.path.with_name(value['id']+'.json')
+        path.write_bytes(deploy.canonical(value))
+        self.worker.process(path)
+        status = json.loads((self.worker.queue/'status'/path.name).read_bytes())
+        self.assertEqual(status['state'], 'succeeded')
+
+    def test_replacing_one_of_16_llm_cards_does_not_consume_another_slot(self):
+        directory = self.worker.overrides/'npc_agents'
+        directory.mkdir(parents=True)
+        for identity in range(902000, 902016):
+            (directory/f'{identity}.json').write_text('{}', encoding='utf-8')
+        self.backend.npc_agents_enabled = True
+        self.worker.process(self.path)
+        self.assertEqual(self.status()['state'], 'succeeded')
+
+    def test_internal_worker_capability_accepts_living_v12_with_selected_llm_control_enabled(self):
+        from tools.realm_lab import manage
+        settings = SimpleNamespace(realm_id=2, ai_profile='living-v12', npc_agents_enabled=True)
+        marker = b'AIWorld.CharacterOverridesDirectory AIWorld.CharacterAppearanceReceiptFile'
+        with patch.object(manage.Settings, 'load', return_value=settings), \
+             patch.object(deploy.Path, 'open', mock_open(read_data=marker)):
+            deploy.internal(SimpleNamespace(action='capabilities'))
+
+    def test_backend_preflight_reads_trusted_runtime_llm_flag(self):
+        backend = deploy.DockerBackend(self.root)
+        with patch.object(backend, 'tool', return_value=b'{"npc_agents_enabled":true}'):
+            backend.preflight()
+        self.assertTrue(backend.npc_agents_enabled)
+        with patch.object(backend, 'tool', return_value=b'{"npc_agents_enabled":false}'):
+            backend.preflight()
+        self.assertFalse(backend.npc_agents_enabled)
 
     def test_start_failure_restores_previous_spec_and_every_original_file(self):
         values = self.seed_originals()

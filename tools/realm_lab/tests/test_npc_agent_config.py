@@ -1,11 +1,13 @@
 """Opt-in NPC decisions preserve the reviewed lab population and legacy flags."""
 from dataclasses import replace
 from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
-from tools.realm_lab import consumer_population, field_population, hunt_population, manage, raid_population, settlement_population
+from tools.realm_lab import consumer_population, field_population, hunt_population, living_v12, manage, raid_population, settlement_population
 from tools.realm_lab.tests.test_setup import environment
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -47,7 +49,8 @@ class NpcAgentConfigurationTests(unittest.TestCase):
                 self.assertEqual(enabled["AIWorld.RecoveryAdviceEnabled"], "0")
 
     def test_unsupported_profiles_and_nonboolean_enablement_fail_before_render(self):
-        for profile in ("disabled", "settlement-v8", "wildlife-v8", "supply-v8", "single-return", *hunt_population.PROFILES):
+        for profile in ("disabled", "settlement-v8", "wildlife-v8", "supply-v8", "single-return",
+                        'authoring-empty', 'residents-v10', 'residents-v11', 'living-v11', *hunt_population.PROFILES):
             with self.subTest(profile=profile), self.assertRaises(manage.SetupError):
                 manage.Settings.load({**environment(), "LAB_AI_PROFILE": profile, "LAB_NPC_AGENTS_ENABLED": "1"})
         for setting in ("true", "2", "-1", "1\nRealmID=1"):
@@ -57,6 +60,53 @@ class NpcAgentConfigurationTests(unittest.TestCase):
         settings = replace(manage.Settings.load(environment()), npc_agents_enabled=True)
         with self.assertRaises(manage.SetupError):
             manage.config_overrides(settings)
+
+    def test_living_v12_llm_opt_in_selects_only_deployed_cards_and_keeps_the_other44_deterministic(self):
+        population = living_v12.Population.load()
+        before = manage.Settings.load({**environment(), 'LAB_AI_PROFILE': 'living-v12'})
+        after = manage.Settings.load({**environment(), 'LAB_AI_PROFILE': 'living-v12', 'LAB_NPC_AGENTS_ENABLED': '1'})
+        baseline = manage.config_overrides(before, population)
+        enabled = manage.config_overrides(after, population)
+        self.assertEqual(len(population.actors), 45)
+        self.assertEqual(enabled['AIWorld.NpcAgentProfilesDirectory'], '"/runtime/characters/npc_agents"')
+        self.assertNotIn('/workspace/data/npc_agents', enabled['AIWorld.NpcAgentProfilesDirectory'])
+        self.assertEqual({key: value for key, value in enabled.items() if value != baseline[key]},
+                         {'AIWorld.NpcAgentEnabled': '1'})
+        for key in ('AIWorld.ScopeSpawnIds', 'AIWorld.LivingResidentsV11.Enabled',
+                    'AIWorld.LivingNeedEvolutionEnabled', 'AIWorld.RemoteInferenceEnabled',
+                    'AIWorld.DynamicTaskEnable', 'AIWorld.RecoveryAdviceEnabled'):
+            self.assertEqual(enabled[key], baseline[key])
+        paused = manage.config_overrides(replace(after, wildlife_enabled=False), population)
+        self.assertEqual(paused['AIWorld.NpcAgentEnabled'], '0')
+
+    def test_authored_capacity_counts_unique_upserts_and_empty_directory_is_benign(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)/'npc_agents'
+            self.assertEqual(manage.authored_npc_profile_capacity(directory), frozenset())
+            self.assertEqual(manage.authored_npc_profile_capacity(directory, 902022), frozenset((902022,)))
+            directory.mkdir()
+            for identity in range(902000, 902016):
+                (directory/f'{identity}.json').write_text('{}', encoding='utf-8')
+            self.assertEqual(manage.authored_npc_profile_capacity(directory, 902000), frozenset(range(902000, 902016)))
+            with self.assertRaises(manage.SetupError):
+                manage.authored_npc_profile_capacity(directory, 902022)
+            (directory/'902022.json').write_text('{}', encoding='utf-8')
+            with self.assertRaises(manage.SetupError):
+                manage.authored_npc_profile_capacity(directory)
+
+    def test_living_v12_capacity_preflight_rejects_17_before_geometry_or_database_work(self):
+        settings = manage.Settings.load({**environment(), 'LAB_AI_PROFILE': 'living-v12', 'LAB_NPC_AGENTS_ENABLED': '1'})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'npc_agents').mkdir()
+            for identity in range(902000, 902017):
+                (root/'npc_agents'/f'{identity}.json').write_text('{}', encoding='utf-8')
+            with patch.object(manage, 'installed_character_directory', return_value=root), \
+                 patch.object(living_v12, 'verify_data') as geometry, patch.object(manage, 'lab_mysql') as query:
+                with self.assertRaisesRegex(manage.SetupError, '16'):
+                    manage.residents_preflight(Path('unused'), settings)
+            geometry.assert_not_called()
+            query.assert_not_called()
 
     def test_wildlife_pause_also_pauses_npc_ownership(self):
         settings = manage.Settings.load({**environment(), "LAB_AI_PROFILE": consumer_population.PROFILE,

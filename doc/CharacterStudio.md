@@ -19,10 +19,19 @@ domov a současné role AI World zachovává stávající serverová konfigurace
 5. Sledujte stav u postavy; načte se i po obnovení stránky. Po stavu
    **Nasazeno** se znovu přihlaste do WoW kvůli novému vzhledu a jménu.
 
-Vlastní vzhled se načítá nezávisle na LLM controlleru. Nasazení nezapíná LLM:
-v dnešním `living-v12` pokračují deterministické role AI World a charakterová
-karta je připravená pro případné samostatné zapnutí LLM. Krátkodobá paměť a
-potřeby se při restartu zatím neukládají, podle zvoleného směru vývoje.
+Vlastní vzhled se načítá nezávisle na LLM controlleru. V `living-v12` lze zapnout
+`LAB_NPC_AGENTS_ENABLED=1` spolu s `AI_NPC_MODEL_ENABLED=1`. Potom se LLM řízení
+vztahuje pouze na postavy skutečně nasazené z ateliéru v
+`runtime/lab/character-overrides/npc_agents`, nejvýše 16 současně. Jejich pohyb,
+řeč a nabídnuté činnosti vybírá model; ostatní obyvatelé pokračují ve svých
+deterministických rolích AI World. Uložení návrhu v knihovně samo LLM nezapne.
+Krátkodobá paměť a potřeby se při restartu zatím neukládají.
+
+Pro rozhovor ve hře vyberte nasazenou postavu, přibližte se do 25 yardů
+s přímou viditelností a napište například `/say Ahoj, kdo jsi?`. Obě postavy
+musejí být živé a na stejné mapě. Odpověď přijde jako šeptání NPC. Příkaz
+`/w JménoNPC` tento chat neobsluhuje. Samotné vytvoření karty modelem
+neprokazuje zapnuté herní dialogy; ty mají vlastní modelový přepínač.
 
 Web připraví podepsaný náhled nad uloženou revizí a může pouze zapsat
 omezený JSON požadavek. Nemá Docker socket ani hesla databáze. Samostatný
@@ -131,11 +140,13 @@ Export obsahuje přesnou charakterovou kartu, vlastní vzhled, předpis herní �
 a editovatelnou zálohu návrhu. Deset Defias zachovává zdroj 38 a ostatních 35
 obyvatel zdroj 11328. Samostatný export vzhledu i celý ZIP lze použít pro řízené
 nasazení; přímé tlačítko vyřídí tentýž vybraný cíl bez ručního přenosu souborů.
-LLM řízení vyžaduje samostatné zapnutí.
+LLM řízení vyžaduje oba přepínače popsané výše; náhled nasazení ukazuje
+konfiguraci controlleru, nikoli důkaz dostupnosti modelové inference.
 
 Řízený profil zachovává všech 45 jmen, šablon, karet a uložených návrhů. [Aktuální provozní doklad](../data/realm_lab/aiworldlab/preview-v12/transit-activation.json)
 potvrzuje 45 živých řízených NPC a nové používání tranzitních tras přes most. Přesuny domovů ani
-změny charakterů tím neprobíhají; LLM zůstává vypnuté.
+změny charakterů tím neprobíhaly. Pozdější samostatné zapnutí LLM pro postavy
+nasazené z ateliéru tuto historickou kontrolu nemění.
 
 Uložení návrhu samo nemění běžící svět. Skutečně pozorované dodávky a farmářské cykly popisuje
 [přehled mapy](../data/realm_lab/aiworldlab/preview-v12/README.md); tvorba postavy sama její úplný cyklus neprokazuje.

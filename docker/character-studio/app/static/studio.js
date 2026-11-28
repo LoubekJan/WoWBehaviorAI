@@ -811,6 +811,9 @@ function renderDeploymentPreview(value) {
   $('#deployment-preview-title').textContent = value.title || 'Bez podtitulu';
   $('#deployment-preview-revision').textContent = String(value.revision);
   $('#deployment-preview-target').textContent = `${value.spawn_id} · mapa ${value.map_id}`;
+  $('#deployment-preview-controller').textContent = value.llm_enabled
+    ? 'Pro nasazenou postavu je v konfiguraci serveru zapnuté LLM řízení. Tento náhled neověřuje dostupnost modelu ani jeho odpovědi.'
+    : 'LLM řízení je v konfiguraci serveru vypnuté. Po nasazení zůstane postava řízená AI World; nasazení samo toto nastavení nemění. Tento náhled neověřuje dostupnost modelu ani jeho odpovědi.';
   $('#deployment-preview-replaces').textContent = value.replaces_name
     ? value.replaces_name === value.name ? `Aktualizuje existující postavu „${value.replaces_name}“.` : `Nahradí postavu „${value.replaces_name}“.`
     : 'Aktualizuje vybrané existující NPC.';
@@ -855,7 +858,7 @@ async function openDeploymentPreview() {
         || !/^[a-f0-9]{64}$/i.test(value.draft_sha256 || '') || typeof value.confirmation !== 'string' || !value.confirmation
         || value.spawn_id !== current.card.spawn_id || value.map_id !== current.card.map_id
         || !value.appearance || !Array.isArray(value.appearance.equipment) || typeof value.name !== 'string'
-        || !Number.isFinite(expiresAt) || expiresAt <= Date.now() || value.requires_restart !== true) throw new Error('Server nevrátil platný náhled celé uložené karty. Obnov náhled a zkus to znovu.');
+        || typeof value.llm_enabled !== 'boolean' || !Number.isFinite(expiresAt) || expiresAt <= Date.now() || value.requires_restart !== true) throw new Error('Server nevrátil platný náhled celé uložené karty. Obnov náhled a zkus to znovu.');
     deploymentPreview = {value, source, expiresAt};
     renderDeploymentPreview(value);
     $('#deployment-dialog-status').textContent = 'Zkontroluj uloženou revizi, cílové NPC a vzhled. Nasazení začne až potvrzením tlačítka níže.';
@@ -1289,7 +1292,7 @@ async function init() {
     } else { normalizeAppearance(); renderForm(); renderLibrary(); }
     loadDeploymentCapabilities();
     try {
-      const module = await import('/static/model-preview.js?v=direct-deploy-20261128-1');
+      const module = await import('/static/model-preview.js?v=character-controller-20261128-1');
       preview = await module.createCharacterPreview($('#model-preview'), {onStatus: setModelStatus});
       previewKey = ''; renderSummary();
     } catch {

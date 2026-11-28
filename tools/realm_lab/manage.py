@@ -25,6 +25,10 @@ except ImportError:  # Direct script invocation inside the lab container.
 RESIDENT_PROFILES = {residents_population.PROFILE: residents_population, residents_v11.PROFILE: residents_v11,
                      living_v11.PROFILE: living_v11, living_v12.PROFILE: living_v12}
 LIVING_PROFILES = frozenset((living_v11.PROFILE, living_v12.PROFILE))
+NPC_AGENT_PROFILES = (consumer_population.PROFILE, raid_population.PROFILE,
+                      field_population.PROFILE, defias_population.PROFILE,
+                      full_population.PROFILE, living_v12.PROFILE)
+MAX_AUTHORED_NPC_PROFILES = 16
 
 
 class SetupError(ValueError):
@@ -105,8 +109,8 @@ class Settings:
         if profile != "disabled" and env.get("LAB_REALM_ID", "2") != "2":
             raise SetupError("The reviewed AI profiles belong to realm 2")
         npc_agents_enabled = bool(number(env, "LAB_NPC_AGENTS_ENABLED", "0", 0, 1))
-        if npc_agents_enabled and profile not in (consumer_population.PROFILE, raid_population.PROFILE, field_population.PROFILE, defias_population.PROFILE, full_population.PROFILE):
-            raise SetupError("LAB_NPC_AGENTS_ENABLED requires consumers-v8, raids-v8, fields-v8, defias-v8 or full-v8")
+        if npc_agents_enabled and profile not in NPC_AGENT_PROFILES:
+            raise SetupError("LAB_NPC_AGENTS_ENABLED requires a reviewed NPC-agent population or living-v12")
         return cls(
             number(env, "LAB_REALM_ID", "2", 2, 255), name,
             address(env, "LAB_REALM_ADDRESS"), address(env, "LAB_REALM_LOCAL_ADDRESS"),
@@ -127,8 +131,8 @@ class Settings:
 
 
 def config_overrides(settings: Settings, scope: single_return.Scope | hunt_population.Population | settlement_population.Population | wildlife_population.Population | supply_population.Population | consumer_population.Population | raid_population.Population | field_population.Population | defias_population.Population | full_population.Population | None = None) -> dict[str, str]:
-    if settings.npc_agents_enabled and settings.ai_profile not in (consumer_population.PROFILE, raid_population.PROFILE, field_population.PROFILE, defias_population.PROFILE, full_population.PROFILE):
-        raise SetupError("NPC agents require consumers-v8, raids-v8, fields-v8, defias-v8 or full-v8")
+    if settings.npc_agents_enabled and settings.ai_profile not in NPC_AGENT_PROFILES:
+        raise SetupError("NPC agents require a reviewed NPC-agent population or living-v12")
     auth = f"{settings.auth_host};{settings.auth_port};{settings.auth_user};{settings.auth_password};auth"
     local = f"lab-mysql;3306;{settings.db_user};{settings.db_password}"
     result = {
@@ -185,7 +189,10 @@ def config_overrides(settings: Settings, scope: single_return.Scope | hunt_popul
         "AIWorld.ScopeAlwaysActive": "0",
         "AIWorld.RemoteInferenceEnabled": "0",
         "AIWorld.NpcAgentEnabled": "0",
-        "AIWorld.NpcAgentProfilesDirectory": '"/workspace/data/npc_agents"',
+        # Only deliberately deployed Studio cards opt into LLM ownership in
+        # living-v12. The 45 shipped baseline cards remain deterministic.
+        "AIWorld.NpcAgentProfilesDirectory": ('"/runtime/characters/npc_agents"'
+            if settings.ai_profile == living_v12.PROFILE else '"/workspace/data/npc_agents"'),
         "AIWorld.CharacterOverridesDirectory": '"/runtime/characters"' if settings.ai_profile == 'living-v12' else '""',
         "AIWorld.CharacterAppearanceReceiptFile": '"/runtime/logs/character-appearances.json"' if settings.ai_profile == 'living-v12' else '""',
         "AIWorld.NpcAgentDecisionIntervalMs": str(settings.npc_agents_decision_interval_ms),
@@ -751,14 +758,55 @@ def authoring_preflight(data: Path, settings: Settings):
     return authoring_empty.preflight(data, settings)
 
 
+def installed_character_directory():
+    mounted = Path('/runtime/characters')
+    if mounted.is_dir():
+        return mounted
+    return Path(os.getenv('LAB_CHARACTER_OVERRIDES_DIR',
+                          str(Path(__file__).resolve().parents[2] / 'runtime/lab/character-overrides')))
+
+
+def authored_npc_profile_capacity(directory: Path, candidate_spawn: int | None = None):
+    """Fail before stopping a world rather than silently exceeding the core cap.
+
+    Count canonical files conservatively, including an invalid card which the
+    optional runtime importer might otherwise ignore. Replacing an existing
+    identity consumes no additional slot. No files are changed by this guard.
+    """
+    if directory.is_symlink():
+        raise SetupError('Linked authored NPC profile directory refused')
+    identities = set()
+    if directory.exists():
+        if not directory.is_dir():
+            raise SetupError('Authored NPC profile directory is unavailable')
+        files = list(directory.glob('*.json'))
+        if len(files) > MAX_AUTHORED_NPC_PROFILES:
+            raise SetupError('At most 16 deliberately authored LLM NPC profiles are supported')
+        for path in files:
+            if (not re.fullmatch(r'9020(?:[0-3][0-9]|4[0-4])\.json', path.name)
+                    or path.is_symlink() or not path.is_file()):
+                raise SetupError('Authored NPC profile filename or file type is invalid')
+            identities.add(int(path.stem))
+    if candidate_spawn is not None:
+        if type(candidate_spawn) is not int or not 902000 <= candidate_spawn <= 902044:
+            raise SetupError('Authored NPC profile target is not reviewed')
+        identities.add(candidate_spawn)
+    if len(identities) > MAX_AUTHORED_NPC_PROFILES:
+        raise SetupError('At most 16 deliberately authored LLM NPC profiles are supported')
+    return frozenset(identities)
+
+
 def residents_preflight(data: Path, settings: Settings, *, bootstrap: bool = False):
     try:
         from . import character_templates
     except ImportError:
         import character_templates
     module = RESIDENT_PROFILES.get(settings.ai_profile)
-    if settings.realm_id != 2 or module is None or settings.npc_agents_enabled:
-        raise SetupError("Native residents require realm 2, a reviewed resident profile and the NPC controller disabled")
+    if (settings.realm_id != 2 or module is None
+            or settings.npc_agents_enabled and settings.ai_profile != living_v12.PROFILE):
+        raise SetupError("Residents require realm 2 and a reviewed profile; authored LLM control is supported only in living-v12")
+    if settings.npc_agents_enabled:
+        authored_npc_profile_capacity(installed_character_directory() / 'npc_agents')
     population = module.verify_data(data)
     bindings = character_templates.verify(settings, allow_restored=bootstrap)
     identities = {binding.spawn_id for binding in bindings}
