@@ -17,9 +17,16 @@ let preview;
 let previewKey = '';
 let previewTimer;
 let toastTimer;
-let generationDocumentId;
 let selectionVersion = 0;
 let generationVersion = 0;
+let generationModels = {available: false, models: [], default_model: '', reason: ''};
+let generationModelsVersion = 0;
+let generationModelsLoading = false;
+let generationRequest;
+let generationValidation;
+let generationProposal;
+let generationPreferredModel = '';
+const authorLabels = {role: 'Povolání / role', faction: 'Frakce', age: 'Věk / životní období', home: 'Domov a prostředí', traits: 'Povahové rysy', values: 'Hodnoty a zásady', goals: 'Cíle a přání', fears: 'Obavy a slabosti', relationships: 'Vztahy a společné vzpomínky', notes: 'Další podklady a tajemství'};
 const equipmentPageSize = 120;
 const equipmentNumbers = new Intl.NumberFormat('cs');
 let equipmentBySlot = new Map();
@@ -463,7 +470,7 @@ function selectCharacter(doc) {
   clearTimeout(equipmentSearchTimer);
   equipmentPages.clear();
   ++selectionVersion;
-  ++generationVersion;
+  invalidateGeneration();
   current = clone(doc);
   current.authoring = {...defaults().authoring, ...current.authoring};
   dirty = false;
@@ -523,6 +530,223 @@ async function exportFile(kind) {
   if (completion().slice(0, 4).some(ready => !ready)) { showTab('export'); throw new Error('Před exportem doplň jméno, osobnost, životopis a platnou identitu NPC.'); }
   if (dirty || !current.id) await save();
   await download(`/api/characters/${current.id}/${kind}`);
+}
+
+function generationDraftFingerprint() {
+  readForm();
+  return JSON.stringify({id: current.id || '', revision: current.revision || 0,
+    card: current.card, authoring: current.authoring, appearance: current.appearance});
+}
+
+function generationSettings() {
+  return {mode: $('#generation-mode').value, model: $('#generation-model').value,
+    generate_appearance: $('#generation-appearance').checked, instruction: $('#generation-instruction').value};
+}
+
+function generationSourceMatches(source) {
+  return $('#generator-dialog').open && source.selection === selectionVersion
+    && source.draft === generationDraftFingerprint()
+    && source.settings === JSON.stringify(generationSettings());
+}
+
+function updateGenerationButtons() {
+  const model = $('#generation-model').value;
+  const modelAvailable = generationModels.available === true && generationModels.models.some(row => row.id === model);
+  const running = !!generationRequest || !!generationValidation;
+  $('#generate-story').disabled = !modelAvailable || generationModelsLoading || running;
+  // A completed proposal is data, not a new inference request. It remains
+  // reviewable/applicable if refreshing the model service temporarily fails.
+  $('#accept-generation').disabled = !generationProposal || generationModelsLoading || running;
+  $('#refresh-generation-models').disabled = generationModelsLoading;
+  $('#generation-model').disabled = generationModelsLoading || generationModels.models.length === 0;
+}
+
+function invalidateGeneration(message = '') {
+  ++generationVersion;
+  generationRequest?.abort(); generationRequest = null;
+  generationValidation?.abort(); generationValidation = null;
+  generationProposal = null;
+  $('#generation-result').hidden = true;
+  $('#proposal-edit-fields').disabled = false;
+  $('#generation-status').textContent = message;
+  updateGenerationButtons();
+}
+
+function renderGenerationMode() {
+  const creating = $('#generation-mode').value === 'new';
+  $('#generation-mode-note').textContent = creating
+    ? 'Vznikne nový neuložený návrh z tvého zadání. Současná uložená postava zůstane zachovaná; cílové NPC zvolíš později.'
+    : 'Použijí se současné údaje postavy. Návrh může změnit jméno i celý charakter; přiřazení k NPC a uložená revize zůstanou zachované.';
+  $('#accept-generation').textContent = creating ? 'Vytvořit návrh nové karty' : 'Převzít celou kartu';
+}
+
+async function loadGenerationModels() {
+  const ticket = ++generationModelsVersion;
+  const previous = $('#generation-model').value || generationPreferredModel;
+  generationModelsLoading = true;
+  $('#generation-model-status').textContent = 'Načítám modely z AI serveru…';
+  updateGenerationButtons();
+  try {
+    const result = await api('/api/generation-models');
+    if (ticket !== generationModelsVersion || !$('#generator-dialog').open) return;
+    if (result.available !== true && (generationProposal || generationRequest)) {
+      generationModels = {...generationModels, available: false,
+        reason: typeof result.reason === 'string' ? result.reason : 'Nabídka modelů není dostupná.'};
+      $('#generation-model-status').textContent = generationModels.reason;
+      return;
+    }
+    generationModels = {available: result.available === true, default_model: result.default_model || '',
+      reason: typeof result.reason === 'string' ? result.reason : '',
+      models: Array.isArray(result.models) ? result.models.filter(row => typeof row.id === 'string' && row.id) : []};
+    const select = $('#generation-model');
+    const placeholder = el('option', generationModels.models.length ? 'Vyber model pro generování…' : 'Modely nejsou dostupné');
+    placeholder.value = '';
+    select.replaceChildren(placeholder, ...generationModels.models.map(row => {
+      const option = el('option', row.name && row.name !== row.id ? `${row.name} · ${row.id}` : row.id);
+      option.value = row.id;
+      return option;
+    }));
+    const advertised = value => generationModels.models.some(row => row.id === value);
+    select.value = advertised(previous) ? previous : advertised(generationModels.default_model) ? generationModels.default_model : '';
+    if (select.value !== previous) invalidateGeneration(generationProposal || generationRequest
+      ? 'Zvolený model se změnil. Vytvoř nový návrh.' : '');
+    generationPreferredModel = select.value;
+    $('#generation-model-status').textContent = generationModels.available && generationModels.models.length
+      ? select.value ? 'Vybraný model se použije pouze pro tento návrh karty.' : 'Vyber dostupný model z nabídky.'
+      : generationModels.reason || 'AI server nyní nenabízí dostupný model pro generování.';
+  } catch (error) {
+    if (ticket !== generationModelsVersion || !$('#generator-dialog').open) return;
+    if (generationProposal || generationRequest) {
+      generationModels = {...generationModels, available: false, reason: error.message};
+      $('#generation-model-status').textContent = error.message;
+      return;
+    }
+    generationModels = {available: false, models: [], default_model: '', reason: error.message};
+    const placeholder = el('option', 'Modely nejsou dostupné'); placeholder.value = '';
+    $('#generation-model').replaceChildren(placeholder);
+    invalidateGeneration();
+    $('#generation-model-status').textContent = error.message;
+  } finally {
+    if (ticket === generationModelsVersion) { generationModelsLoading = false; updateGenerationButtons(); }
+  }
+}
+
+function openGenerator() {
+  if (busy) return;
+  readForm();
+  invalidateGeneration();
+  const hasContent = !!current.id || ['name', 'backstory', 'personality'].some(key => current.card[key]?.trim())
+    || authorKeys.some(key => current.authoring[key]?.trim())
+    || JSON.stringify(current.appearance) !== JSON.stringify(defaults().appearance);
+  $('#generation-mode').value = hasContent ? 'current' : 'new';
+  $('#generation-appearance').checked = !hasContent;
+  renderGenerationMode();
+  $('#generator-dialog').showModal();
+  loadGenerationModels();
+}
+
+function renderGenerationReview(proposal) {
+  $('#proposal-name').value = proposal.profile.name;
+  $('#proposal-backstory').value = proposal.profile.backstory;
+  $('#proposal-personality').value = proposal.profile.personality;
+  $('#proposal-authoring-fields').replaceChildren(...authorKeys.map(key => {
+    const label = el('label', authorLabels[key], 'field');
+    const input = el(key === 'role' || key === 'faction' || key === 'age' ? 'input' : 'textarea');
+    input.id = `proposal-author-${key}`; input.value = proposal.authoring[key] || '';
+    input.maxLength = 4096;
+    if (input.tagName === 'TEXTAREA') input.rows = key === 'relationships' || key === 'notes' ? 3 : 2;
+    label.htmlFor = input.id; label.append(input); return label;
+  }));
+  const appearance = proposal.appearance;
+  const raceName = catalog.races.find(row => row.id === appearance.race)?.name || `Rasa ${appearance.race}`;
+  $('#proposal-appearance-summary').textContent = `${raceName} · ${appearance.gender === 1 ? 'žena' : 'muž'} · odstín kůže ${appearance.skin + 1} · obličej ${appearance.face + 1} · účes ${appearance.hair_style + 1} · barva vlasů ${appearance.hair_color + 1} · vousy / doplňky ${appearance.facial_hair + 1}`;
+  const gear = Array.isArray(appearance.equipment) ? appearance.equipment : [];
+  $('#proposal-equipment').replaceChildren(...(gear.length ? gear.map(item => {
+    const label = equipmentById.get(`${item.slot}:${item.item_id}`)?.label || `Předmět #${item.item_id}`;
+    const slot = catalog.equipment_slots.find(row => slotId(row) === item.slot);
+    return el('li', `${slot ? slotName(slot) : item.slot}: ${label} · ${item.item_id}`);
+  }) : [el('li', 'Bez výbavy.')]));
+  const selectedModel = generationModels.models.find(row => row.id === proposal.model);
+  $('#generation-model-used').textContent = `Model návrhu: ${selectedModel?.name || proposal.model}`;
+  $('#generation-suggestions').replaceChildren(...(proposal.suggestions || []).map(item => el('li', item)));
+  $('#generation-result').hidden = false;
+}
+
+function readGenerationProposal() {
+  return {profile: {name: $('#proposal-name').value, backstory: $('#proposal-backstory').value,
+    personality: $('#proposal-personality').value},
+  authoring: Object.fromEntries(authorKeys.map(key => [key, $(`#proposal-author-${key}`).value])),
+  appearance: clone(generationProposal.value.appearance), suggestions: clone(generationProposal.value.suggestions || []),
+  model: generationProposal.value.model};
+}
+
+async function generateCard() {
+  if ($('#generate-story').disabled) return;
+  readForm();
+  const settings = generationSettings();
+  if (settings.mode === 'new' && !settings.instruction.trim()) {
+    $('#generation-status').textContent = 'Popiš novou postavu alespoň jednou větou. Jméno může navrhnout model.';
+    $('#generation-instruction').focus(); return;
+  }
+  invalidateGeneration();
+  const source = {selection: selectionVersion, draft: generationDraftFingerprint(), settings: JSON.stringify(settings), mode: settings.mode, model: settings.model};
+  const version = generationVersion;
+  const controller = new AbortController(); generationRequest = controller;
+  updateGenerationButtons();
+  $('#generation-status').textContent = 'Vybraný model tvoří celou kartu. Generování nebo první spuštění modelu může trvat až tři minuty…';
+  const input = settings.mode === 'new' ? defaults() : {card: clone(current.card), authoring: clone(current.authoring), appearance: clone(current.appearance)};
+  try {
+    const proposal = await api('/api/generate-card', {method: 'POST', signal: controller.signal,
+      body: JSON.stringify({...input, instruction: settings.instruction, model: settings.model, generate_appearance: settings.generate_appearance})});
+    if (generationRequest !== controller || version !== generationVersion || !generationSourceMatches(source)) return;
+    if (proposal?.model !== settings.model || !proposal.profile || !proposal.authoring || !proposal.appearance) throw new Error('Model nevrátil úplný ověřený návrh karty.');
+    generationProposal = {source, version, value: proposal};
+    renderGenerationReview(proposal);
+    $('#generation-status').textContent = 'Celá karta je připravená. Zkontroluj a uprav jednotlivá pole; převzetí ji ještě neuloží.';
+  } catch (error) {
+    if (generationRequest === controller && version === generationVersion && generationSourceMatches(source)) $('#generation-status').textContent = error.message;
+  } finally {
+    if (generationRequest === controller) generationRequest = null;
+    updateGenerationButtons();
+  }
+}
+
+async function acceptGeneratedCard() {
+  if ($('#accept-generation').disabled || !generationProposal) return;
+  const proposalState = generationProposal;
+  const source = proposalState.source;
+  if (!generationSourceMatches(source) || proposalState.version !== generationVersion) {
+    invalidateGeneration('Postava nebo zadání se změnily. Vytvoř nový návrh pro aktuální kartu.'); return;
+  }
+  const publicProposal = readGenerationProposal();
+  const reviewFingerprint = JSON.stringify(publicProposal);
+  const controller = new AbortController(); generationValidation = controller;
+  $('#proposal-edit-fields').disabled = true;
+  updateGenerationButtons();
+  $('#generation-status').textContent = 'Ověřuji celou kartu a výbavu…';
+  try {
+    const verified = await api('/api/validate-generated-card', {method: 'POST', signal: controller.signal, body: JSON.stringify(publicProposal)});
+    if (generationValidation !== controller || generationProposal !== proposalState || proposalState.version !== generationVersion || !generationSourceMatches(source)) return;
+    if (JSON.stringify(readGenerationProposal()) !== reviewFingerprint) throw new Error('Návrh se během ověřování změnil. Zkontroluj ho a znovu potvrď převzetí.');
+    if (verified.model !== source.model || !verified.profile || !verified.authoring || !verified.appearance) throw new Error('Server nevrátil úplnou ověřenou kartu.');
+    if (source.mode === 'new' && !canLeave()) return;
+    const next = source.mode === 'new' ? defaults() : current;
+    next.card.name = verified.profile.name;
+    next.card.backstory = verified.profile.backstory;
+    next.card.personality = verified.profile.personality;
+    next.authoring = Object.fromEntries(authorKeys.map(key => [key, verified.authoring[key] || '']));
+    next.appearance = clone(verified.appearance);
+    $('#generator-dialog').close();
+    if (source.mode === 'new') selectCharacter(next); else renderForm();
+    changed();
+    toast('Celá karta je převzatá do návrhu. Zkontroluj vzhled a změny ulož tlačítkem Uložit postavu.');
+  } catch (error) {
+    if (generationValidation === controller && generationProposal === proposalState) $('#generation-status').textContent = error.message;
+  } finally {
+    if (generationValidation === controller) generationValidation = null;
+    $('#proposal-edit-fields').disabled = false;
+    updateGenerationButtons();
+  }
 }
 
 function setupEvents() {
@@ -600,36 +824,23 @@ function setupEvents() {
       characters.unshift(doc); selectCharacter(doc); toast('Karta byla importovaná do ateliéru.');
     });
   });
-  $('#open-generator').addEventListener('click', () => {
-    readForm(); generationDocumentId = selectionVersion; ++generationVersion;
-    $('#generation-result').hidden = true; $('#generation-status').textContent = '';
-    $('#generator-dialog').showModal();
+  for (const id of ['open-generator', 'open-generator-header']) $(`#${id}`).addEventListener('click', openGenerator);
+  $('#refresh-generation-models').addEventListener('click', loadGenerationModels);
+  $('#generation-model').addEventListener('change', () => {
+    generationPreferredModel = $('#generation-model').value;
+    invalidateGeneration('Zvolený model se změnil. Vytvoř návrh s vybraným modelem.');
   });
-  $('#generate-story').addEventListener('click', async () => {
-    const button = $('#generate-story'); if (button.disabled) return;
-    readForm(); button.disabled = true;
-    const selectedVersion = selectionVersion;
-    const requestVersion = ++generationVersion;
-    $('#generation-result').hidden = true;
-    $('#generation-status').textContent = 'Qwen právě píše. Může to trvat až půl minuty…';
-    try {
-      const result = await api('/api/generate', {method: 'POST', body: JSON.stringify({card: current.card, appearance: current.appearance, authoring: current.authoring, instruction: $('#generation-instruction').value})});
-      if (selectedVersion !== selectionVersion || requestVersion !== generationVersion) return;
-      $('#proposal-backstory').value = result.backstory;
-      $('#proposal-personality').value = result.personality;
-      $('#generation-suggestions').replaceChildren(...(result.suggestions || []).map(item => el('li', item)));
-      $('#generation-result').hidden = false;
-      $('#generation-status').textContent = 'Návrh je připravený. Uprav ho a převezmi, až ti bude vyhovovat.';
-    } catch (error) { if (selectedVersion === selectionVersion && requestVersion === generationVersion) $('#generation-status').textContent = error.message; }
-    finally { button.disabled = false; }
+  $('#generation-mode').addEventListener('change', () => {
+    $('#generation-appearance').checked = $('#generation-mode').value === 'new';
+    renderGenerationMode(); invalidateGeneration('Režim návrhu se změnil. Vytvoř nový návrh.');
   });
-  $('#accept-generation').addEventListener('click', () => {
-    if (generationDocumentId !== selectionVersion) { toast('Vybraná postava se změnila. Vygeneruj návrh pro aktuální postavu.', true); return; }
-    current.card.backstory = $('#proposal-backstory').value;
-    current.card.personality = $('#proposal-personality').value;
-    $('#generator-dialog').close(); renderForm(); changed(); toast('Návrh byl převzatý. Zkontroluj ho a ulož postavu.');
+  $('#generation-appearance').addEventListener('change', () => invalidateGeneration('Volba vzhledu se změnila. Vytvoř nový návrh.'));
+  $('#generation-instruction').addEventListener('input', () => invalidateGeneration());
+  $('#generate-story').addEventListener('click', generateCard);
+  $('#accept-generation').addEventListener('click', acceptGeneratedCard);
+  $('#generator-dialog').addEventListener('close', () => {
+    ++generationModelsVersion; generationModelsLoading = false; invalidateGeneration();
   });
-  $('#generator-dialog').addEventListener('close', () => { ++generationVersion; });
   $('#rotate-left').addEventListener('click', () => preview?.rotate?.(-0.3));
   $('#rotate-right').addEventListener('click', () => preview?.rotate?.(0.3));
   window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
@@ -668,7 +879,7 @@ async function init() {
       selectCharacter({...defaults(), card: clone(source.card), appearance: clone(source.appearance)});
     } else { normalizeAppearance(); renderForm(); renderLibrary(); }
     try {
-      const module = await import('/static/model-preview.js?v=wardrobe-20261128-1');
+      const module = await import('/static/model-preview.js?v=full-card-20261128-1');
       preview = await module.createCharacterPreview($('#model-preview'), {onStatus: setModelStatus});
       previewKey = ''; renderSummary();
     } catch {

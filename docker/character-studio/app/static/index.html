@@ -6,8 +6,8 @@
   <meta name="theme-color" content="#121918">
   <title>Ateliér postav · AI World</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231b2925'/%3E%3Cpath d='M16 5L26 11V23L16 29 6 23V11Z' stroke='%23d2b579' fill='none'/%3E%3Cpath d='M16 9V24M10 13L22 20M22 13L10 20' stroke='%23d2b579'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/studio.css?v=wardrobe-20261128-1">
-  <script src="/static/studio.js?v=wardrobe-20261128-1" type="module"></script>
+  <link rel="stylesheet" href="/static/studio.css?v=full-card-20261128-1">
+  <script src="/static/studio.js?v=full-card-20261128-1" type="module"></script>
 </head>
 <body>
   <header class="topbar">
@@ -27,7 +27,7 @@
     <main class="main-workspace">
       <div class="page-heading"><div><span class="eyebrow">KAŽDÝ PŘÍBĚH ZAČÍNÁ POSTAVOU</span><h1>Dej světu vlastní tvář.</h1></div><span class="version-chip">WoW 3.3.5a</span></div>
       <div id="global-error" class="notice error" role="alert" hidden></div>
-      <section class="character-heading" aria-label="Vybraná postava"><div class="character-heading-left"><div id="character-emblem" class="character-emblem">N</div><div><h2 id="character-title">Nová postava</h2><div class="character-meta"><span id="character-subtitle">Tvůj další příběh</span><span class="meta-divider">·</span><span id="save-state" role="status">Neuložený návrh</span></div></div></div><div class="heading-actions"><button id="duplicate-character" class="button ghost" title="Vytvořit kopii">⧉ <span>Kopie</span></button><button id="save-character" class="button primary"><span>✓</span> Uložit postavu</button></div></section>
+      <section class="character-heading" aria-label="Vybraná postava"><div class="character-heading-left"><div id="character-emblem" class="character-emblem">N</div><div><h2 id="character-title">Nová postava</h2><div class="character-meta"><span id="character-subtitle">Tvůj další příběh</span><span class="meta-divider">·</span><span id="save-state" role="status">Neuložený návrh</span></div></div></div><div class="heading-actions"><button type="button" id="open-generator-header" class="button gold">Navrhnout celou kartu s AI</button><button id="duplicate-character" class="button ghost" title="Vytvořit kopii">⧉ <span>Kopie</span></button><button id="save-character" class="button primary"><span>✓</span> Uložit postavu</button></div></section>
       <div class="editor-grid">
         <section class="editor-panel" aria-label="Editor postavy">
           <nav class="tabs" aria-label="Části charakterové karty" role="tablist"><button class="tab active" id="tab-appearance" data-tab="appearance" role="tab" aria-controls="panel-appearance" aria-selected="true"><span>01</span> Vzhled</button><button class="tab" id="tab-personality" data-tab="personality" role="tab" aria-controls="panel-personality" aria-selected="false"><span>02</span> Charakter</button><button class="tab" id="tab-story" data-tab="story" role="tab" aria-controls="panel-story" aria-selected="false"><span>03</span> Příběh</button><button class="tab" id="tab-export" data-tab="export" role="tab" aria-controls="panel-export" aria-selected="false"><span>04</span> Export</button></nav>
@@ -59,7 +59,7 @@
               <div class="section-heading"><div><span class="eyebrow">CO BYLO PŘEDTÍM</span><h3>Příběh, který si nese s sebou.</h3></div><span class="small-icon">✎</span></div>
               <label class="field">Vztahy a společné vzpomínky<textarea data-author="relationships" rows="4" maxlength="4000" placeholder="Koho zná, komu věří a co spolu zažili? Zmiň konkrétní jména a události."></textarea></label>
               <label class="field">Další podklady a tajemství<textarea data-author="notes" rows="3" maxlength="4000" placeholder="Minulost, tajemství, důležité události nebo hranice příběhu…"></textarea></label>
-              <div class="ai-invitation"><div class="ai-symbol">✦</div><div><h4>Spoluautor, když potřebuješ inspiraci.</h4><p>Qwen z tvých podkladů navrhne životopis a osobnost. Text si před převzetím upravíš.</p></div><button type="button" id="open-generator" class="button gold">Navrhnout s AI <span>↗</span></button></div>
+              <div class="ai-invitation"><div class="ai-symbol">✦</div><div><h4>Spoluautor, když potřebuješ inspiraci.</h4><p>Vybraný AI model navrhne celou kartu, včetně charakteru, příběhu a volitelně vzhledu. Návrh si před převzetím upravíš.</p></div><button type="button" id="open-generator" class="button gold">Navrhnout celou kartu</button></div>
               <label class="field">Životopis pro herního agenta <span class="field-caption">Piš z pohledu postavy. Minulost odděl od toho, co se právě děje.</span><textarea id="card-backstory" data-card="backstory" rows="14" placeholder="Narodil jsem se v malé vesnici…"></textarea><span id="backstory-counter" class="byte-counter"></span></label>
             </div>
 
@@ -80,11 +80,37 @@
 
         <aside class="preview-panel" aria-label="Náhled postavy"><div class="preview-header"><span class="eyebrow">TVOJE POSTAVA</span><span class="preview-badge">NÁHLED</span></div><div class="model-stage"><div class="stage-glow"></div><div class="stage-ring"></div><div id="model-preview" class="model-preview"></div><div id="model-fallback" class="model-fallback"><span class="model-loading-mark">◇</span><p id="model-status">Připravuji náhled postavy…</p><small id="model-status-detail">Parametry vzhledu se ukládají spolu s kartou.</small></div><span class="stage-corner top-left"></span><span class="stage-corner bottom-right"></span><div class="preview-controls"><button id="rotate-left" class="icon-button" title="Otočit doleva" aria-label="Otočit model doleva">↶</button><span>TAŽENÍM OTÁČEJ · KOLEČKEM PŘIBLIŽUJ</span><button id="rotate-right" class="icon-button" title="Otočit doprava" aria-label="Otočit model doprava">↷</button></div></div><p id="preview-render-note" class="preview-render-note" role="status">Původní model 3.3.5a · statická póza. Výbavu ověř ve hře.</p><div class="preview-description"><div class="preview-name-row"><h3 id="preview-name">Nová postava</h3><span class="diamond">✧</span></div><p id="preview-race">Člověk · muž</p><div class="preview-tags"><span id="preview-faction">Bez příslušnosti</span><span id="preview-role">Role čeká na příběh</span></div><p id="preview-quote" class="preview-quote">„Každý, koho potkáš, má příběh. Tenhle teprve začíná.“</p><div class="card-completeness"><div><span>Charakterová karta</span><strong id="completion-label">0 / 4</strong></div><div class="progress-track"><span id="completion-bar"></span></div></div></div><div class="preview-footnote"><span>✦</span> Tvář tvoří první dojem. Charakter rozhodne, co přijde potom.</div></aside>
       </div>
-      <footer class="page-footer"><span>AI WORLD LAB <span>·</span> Tvořeno pro živý svět.</span><span>Karty · vlastní vzhled · Qwen</span></footer>
+      <footer class="page-footer"><span>AI WORLD LAB <span>·</span> Tvořeno pro živý svět.</span><span>Karty · vlastní vzhled · generátor AI</span></footer>
     </main>
   </div>
 
-  <dialog id="generator-dialog" class="generator-dialog"><form method="dialog"><button class="dialog-close icon-button" aria-label="Zavřít dialog">×</button></form><span class="eyebrow">SPOLEČNĚ S QWENEM</span><h2>Dej příběhu první směr.</h2><p class="section-description">Použijí se jméno, podklady charakteru a aktuální karta. Žádný text se nepřevezme bez tvého rozhodnutí.</p><label class="field">Co má návrh zdůraznit?<textarea id="generation-instruction" rows="3" maxlength="2000" placeholder="Např. sousedské vztahy, nenápadné tajemství a suchý humor. Bez velkého hrdinství."></textarea></label><button id="generate-story" class="button gold">✦ Navrhnout příběh a osobnost</button><p id="generation-status" class="generation-status" role="status"></p><div id="generation-result" hidden><label class="field">Navržený životopis<textarea id="proposal-backstory" rows="10"></textarea></label><label class="field">Navržená osobnost<textarea id="proposal-personality" rows="6"></textarea></label><ul id="generation-suggestions" class="suggestions"></ul><button id="accept-generation" class="button primary">Převzít upravený návrh</button></div></dialog>
+  <dialog id="generator-dialog" class="generator-dialog" aria-labelledby="generator-title">
+    <form method="dialog"><button class="dialog-close icon-button" aria-label="Zavřít dialog">×</button></form>
+    <span class="eyebrow">CELÁ POSTAVA S AI</span><h2 id="generator-title">Od zadání k celé kartě.</h2>
+    <p class="section-description">Model navrhne jméno, všechny charakterové podklady, životopis a osobnost. Může připravit také vzhled a výbavu. Návrh nejprve zkontroluješ; do uložené postavy ani do hry se sám nepřenese.</p>
+    <div class="generation-setup-grid">
+      <label class="field">Co chceš vytvořit?<select id="generation-mode"><option value="current">Doplnit nebo přepracovat současnou kartu</option><option value="new">Novou kartu z krátkého zadání</option></select></label>
+      <div class="generation-model-field"><label class="field" for="generation-model">Model pro generování<select id="generation-model" aria-describedby="generation-model-status"><option value="">Načítám modely…</option></select></label><button type="button" id="refresh-generation-models" class="text-button">Obnovit modely</button></div>
+    </div>
+    <p id="generation-model-status" class="generation-model-status" role="status"></p>
+    <p id="generation-mode-note" class="generation-mode-note"></p>
+    <label class="generation-appearance-option"><input id="generation-appearance" type="checkbox"><span>Navrhnout také vzhled a výbavu<span class="field-caption">Při vypnutí zůstane současný vzhled; u nové karty výchozí lidská podoba.</span></span></label>
+    <label class="field">Zadání pro celou kartu<textarea id="generation-instruction" rows="4" maxlength="2000" placeholder="Např. starší trpasličí kovářka, která se přistěhovala za prací. Suchý humor, strach z hluboké vody, pracovní oděv a nenápadné osobní tajemství."></textarea></label>
+    <button type="button" id="generate-story" class="button gold">Navrhnout celou kartu</button>
+    <p id="generation-status" class="generation-status" role="status"></p>
+    <div id="generation-result" hidden>
+      <div class="generation-review-heading"><h3>Návrh celé karty</h3><p id="generation-model-used" class="field-caption"></p></div>
+      <fieldset id="proposal-edit-fields" class="proposal-edit-fields"><legend>Údaje můžeš před převzetím upravit</legend>
+        <label class="field">Navržené jméno<input id="proposal-name" maxlength="32"></label>
+        <div id="proposal-authoring-fields" class="proposal-authoring-grid"></div>
+        <label class="field">Navržený životopis<textarea id="proposal-backstory" rows="10" maxlength="8192"></textarea></label>
+        <label class="field">Navržená osobnost<textarea id="proposal-personality" rows="6" maxlength="2048"></textarea></label>
+      </fieldset>
+      <div class="proposal-appearance"><h4>Vzhled a výbava</h4><p id="proposal-appearance-summary"></p><ul id="proposal-equipment"></ul><p class="field-caption">Po převzetí vzhled prohlédneš a upravíš v části Vzhled. Kartu uložíš samostatně.</p></div>
+      <ul id="generation-suggestions" class="suggestions"></ul>
+      <button type="button" id="accept-generation" class="button primary">Převzít celou kartu</button>
+    </div>
+  </dialog>
   <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>
