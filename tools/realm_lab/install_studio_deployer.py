@@ -21,6 +21,11 @@ def quote(path):
 
 def render_unit(root=ROOT, python=None):
     python = python or Path(sys.executable).resolve()
+    # WorkingDirectory is one literal path, not a shell/argv word list.
+    # Unlike ExecStart/ReadWritePaths, quotes become part of this setting.
+    directory = str(root)
+    quote(root)  # Apply the same control-character/specifier input guard.
+    directory = directory.replace('%', '%%')
     return f'''[Unit]
 Description=AI World Character Studio deployment worker
 Requires=docker.service
@@ -29,7 +34,7 @@ After=docker.service network-online.target
 [Service]
 Type=simple
 User=root
-WorkingDirectory={quote(root)}
+WorkingDirectory={directory}
 ExecStart={quote(python)} -u {quote(root / 'tools/realm_lab/studio_deploy.py')} --serve
 Restart=on-failure
 RestartSec=5
