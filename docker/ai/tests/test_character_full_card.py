@@ -31,6 +31,26 @@ PROPOSAL = {'profile': {'name': 'Nela', 'backstory': 'Jsem Nela. Vyrostla jsem v
                         'personality': 'Mluvím přirozeně česky a klidně, nevědomost přiznám.'},
             'authoring': AUTHORING, 'appearance_token': 'look_female',
             'equipment_tokens': ['gear_new_chest', 'gear_hand'], 'suggestions': ['Kdo zná její minulost?']}
+SLOTS = ('head', 'shoulder', 'shirt', 'chest', 'waist', 'legs', 'feet', 'wrist',
+         'hands', 'back', 'tabard', 'main_hand', 'off_hand', 'ranged')
+
+
+def model_proposal(value=PROPOSAL, request=REQUEST):
+    """Keep API fixtures convenient while emulating the stricter model wire format."""
+    result = copy.deepcopy(value)
+    if not isinstance(result, dict) or 'equipment_tokens' not in result or 'equipment_by_slot' in result:
+        return result
+    tokens = result['equipment_tokens']
+    offered = {row['token']: row['slot'] for row in request['equipment']}
+    if (not isinstance(tokens, list) or any(not isinstance(token, str) or token not in offered for token in tokens)
+            or len(set(tokens)) != len(tokens) or len({offered[token] for token in tokens}) != len(tokens)):
+        # Invalid legacy fixtures remain invalid; never silently repair them.
+        return result
+    result['equipment_by_slot'] = dict.fromkeys(SLOTS)
+    result.pop('equipment_tokens')
+    for token in tokens:
+        result['equipment_by_slot'][offered[token]] = token
+    return result
 
 
 class Provider:
@@ -53,7 +73,8 @@ class Provider:
             await asyncio.sleep(self.delay)
         if isinstance(self.value, Exception):
             raise self.value
-        return self.value if isinstance(self.value, str) else json.dumps(self.value, ensure_ascii=False)
+        return self.value if isinstance(self.value, str) else json.dumps(
+            model_proposal(self.value, json.loads(context)), ensure_ascii=False)
 
 
 class CompleteCharacterTests(unittest.TestCase):
@@ -105,13 +126,15 @@ class CompleteCharacterTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         schema = self.provider.schemas[-1]
         self.assertIsInstance(schema, dict)
-        self.assertEqual(set(schema['properties']), set(PROPOSAL))
+        self.assertEqual(set(schema['properties']), (set(PROPOSAL) - {'equipment_tokens'}) | {'equipment_by_slot'})
         self.assertNotIn('model', schema['properties'])
         self.assertEqual(schema['properties']['appearance_token']['enum'],
                          [row['token'] for row in REQUEST['looks']])
-        gear_schema = schema['properties']['equipment_tokens']
-        self.assertEqual(gear_schema['items']['enum'], [row['token'] for row in REQUEST['equipment']])
-        self.assertEqual(gear_schema['maxItems'], 14)
+        gear_schema = schema['properties']['equipment_by_slot']
+        self.assertEqual(set(gear_schema['properties']), set(SLOTS))
+        for slot in SLOTS:
+            self.assertEqual(set(gear_schema['properties'][slot]['enum']),
+                             {None, *(row['token'] for row in REQUEST['equipment'] if row['slot'] == slot)})
 
         def check_objects(node):
             if isinstance(node, dict):
@@ -129,18 +152,19 @@ class CompleteCharacterTests(unittest.TestCase):
         # The transport contract is separate from the authored/model context.
         self.assertNotIn('response_schema', self.provider.calls[-1][1])
 
-    def test_frozen_appearance_schema_offers_only_current_tokens_and_count(self):
+    def test_frozen_appearance_schema_requires_current_token_or_null_in_each_slot(self):
         self.provider.value = {**PROPOSAL, 'appearance_token': 'look_current',
                                'equipment_tokens': ['gear_old_chest']}
         response = self.post({**REQUEST, 'generate_appearance': False})
         self.assertEqual(response.status_code, 200, response.text)
         schema = self.provider.schemas[-1]['properties']
         self.assertEqual(schema['appearance_token']['enum'], ['look_current'])
-        self.assertEqual(schema['equipment_tokens']['items']['enum'], ['gear_old_chest'])
-        self.assertEqual(schema['equipment_tokens']['minItems'], 1)
-        self.assertEqual(schema['equipment_tokens']['maxItems'], 1)
+        gear = schema['equipment_by_slot']['properties']
+        self.assertEqual(gear['chest']['enum'], ['gear_old_chest'])
+        for slot in set(SLOTS) - {'chest'}:
+            self.assertEqual(gear[slot]['enum'], [None])
 
-    def test_empty_equipment_schema_allows_only_empty_list_without_empty_enum(self):
+    def test_empty_equipment_schema_requires_all_slots_null_and_api_returns_empty_list(self):
         self.provider.value = {**PROPOSAL, 'appearance_token': 'look_current', 'equipment_tokens': []}
         for generate_appearance in (False, True):
             data = {**REQUEST, 'generate_appearance': generate_appearance,
@@ -148,11 +172,42 @@ class CompleteCharacterTests(unittest.TestCase):
             with self.subTest(generate_appearance=generate_appearance):
                 response = self.post(data)
                 self.assertEqual(response.status_code, 200, response.text)
-                schema = self.provider.schemas[-1]['properties']['equipment_tokens']
-                self.assertEqual(schema['minItems'], 0)
-                self.assertEqual(schema['maxItems'], 0)
-                self.assertEqual(schema['items']['type'], 'string')
-                self.assertNotIn('enum', schema['items'])
+                self.assertEqual(response.json()['equipment_tokens'], [])
+                schema = self.provider.schemas[-1]['properties']['equipment_by_slot']
+                self.assertEqual(set(schema['required']), set(SLOTS))
+                for slot in SLOTS:
+                    self.assertEqual(schema['properties'][slot]['enum'], [None])
+
+    def test_model_slot_contract_rejects_missing_extra_wrong_slot_or_unknown_values(self):
+        cases = []
+        missing = model_proposal()
+        del missing['equipment_by_slot']['head']
+        cases.append(missing)
+        for slot, token in (('neck', None), ('head', 'gear_new_chest'), ('chest', 'gear_hand'),
+                            ('chest', 'invented'), ('head', 42), ('head', '')):
+            value = model_proposal()
+            value['equipment_by_slot'][slot] = token
+            cases.append(value)
+        extra_root = model_proposal()
+        extra_root['equipment_tokens'] = PROPOSAL['equipment_tokens']
+        cases.append(extra_root)
+        for value in cases:
+            self.provider.value = value
+            with self.subTest(slots=value['equipment_by_slot']):
+                self.assertEqual(self.post().status_code, 502)
+
+    def test_model_can_fill_all_fourteen_slots_without_changing_api_card_shape(self):
+        data = copy.deepcopy(REQUEST)
+        data['current_equipment'] = []
+        data['equipment'] = [{'token': 'gear_' + slot, 'label': 'Oděv ' + slot,
+                              'slot': slot, 'item_id': index + 1} for index, slot in enumerate(SLOTS)]
+        value = copy.deepcopy(PROPOSAL)
+        value['equipment_tokens'] = [row['token'] for row in data['equipment']]
+        self.provider.value = model_proposal(value, data)
+        response = self.post(data)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {**value, 'model': 'other'})
+        self.assertNotIn('equipment_by_slot', response.json())
 
     def test_generated_name_role_and_text_limits_are_enforced(self):
         for section, key, value in (('profile', 'name', ''), ('profile', 'name', 'a' * 33),

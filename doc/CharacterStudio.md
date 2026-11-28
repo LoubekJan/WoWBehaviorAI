@@ -28,7 +28,9 @@ povolání, frakce nebo výslovného ID; již oblečené položky jsou vždy zac
 mezi možnostmi. Model vybírá jen nabídnuté volby. Skutečné parametry a
 `display_id` doplní server z katalogu a před převzetím je znovu ověří.
 Celá karta se generuje podle JSON schématu s povinnými vnořenými poli a
-nabídnutými tokeny vzhledu a výbavy. Poskytovatel musí podporovat
+nabídnutými tokeny vzhledu a výbavy. Model má pro každou pozici samostatnou
+volbu předmětu nebo prázdnou hodnotu, takže nemůže navrhnout dva předměty
+na stejnou pozici. Poskytovatel musí podporovat
 `response_format: json_schema`; tento formát podporuje také místní
 [llama.cpp server](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md).
 Neplatný výstup se odmítne; obsah karty se neopravuje domýšlením chybějících údajů.
