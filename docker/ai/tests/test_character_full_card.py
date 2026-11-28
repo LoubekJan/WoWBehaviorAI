@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.character_studio import authoring_slot, get_authoring_config, get_card_authoring_provider
 from app.character_authoring_provider import ModelSelectionError
-from app.model_provider import ModelProviderConfig, ModelProviderTimeout, ModelProviderUnavailable
+from app.model_provider import ModelProviderBadStatus, ModelProviderConfig, ModelProviderTimeout, ModelProviderUnavailable
 from app.npc_agent import get_npc_config
 
 CONFIG = ModelProviderConfig(True, 'http://fixed.invalid/v1/chat/completions', 'default',
@@ -197,6 +197,39 @@ class CompleteCharacterTests(unittest.TestCase):
                       {**PROPOSAL, 'suggestions': ['x\ncontrol']}):
             self.provider.value = value
             self.assertEqual(self.post().status_code, 502)
+
+    def test_failure_diagnostics_classify_phase_without_logging_prose_or_unknown_keys(self):
+        secret = 'PRIVATE_NPC_TEXT_AND_KEY'
+        invalid_schema = copy.deepcopy(PROPOSAL)
+        invalid_schema['authoring']['age'] = 42
+        invalid_schema['authoring'][secret] = secret
+        cases = [('provider', ModelProviderBadStatus(504), 'ModelProviderBadStatus'),
+                 ('provider', ModelProviderUnavailable(secret), 'ModelProviderUnavailable'),
+                 ('json', secret, 'JSONDecodeError'),
+                 ('schema', invalid_schema, 'ValidationError'),
+                 ('choices', {**PROPOSAL, 'appearance_token': secret}, 'ValueError'),
+                 ('output-size', secret * 4000, 'ValueError')]
+        for phase, value, exception_name in cases:
+            self.provider.value = value
+            with self.subTest(phase=phase), self.assertLogs('ai-server.character_studio', level='WARNING') as captured:
+                response = self.post()
+            self.assertEqual(response.status_code, 502, response.text)
+            self.assertEqual(response.json(), {'detail': 'invalid complete character authoring response'})
+            diagnostic = '\n'.join(captured.output)
+            self.assertIn('phase=' + phase, diagnostic)
+            self.assertIn('exception=' + exception_name, diagnostic)
+            self.assertNotIn(secret, diagnostic)
+            self.assertNotIn(CONFIG.api_key, diagnostic)
+            self.assertNotIn(CONFIG.url, diagnostic)
+            self.assertNotIn(PROPOSAL['profile']['backstory'], diagnostic)
+            self.assertNotIn('Traceback', diagnostic)
+            if phase == 'schema':
+                self.assertIn('"loc":["authoring","age"]', diagnostic)
+                self.assertIn('"type":"string_type"', diagnostic)
+                self.assertIn('<field>', diagnostic)
+                self.assertNotIn('"input"', diagnostic)
+            if exception_name == 'ModelProviderBadStatus':
+                self.assertIn('status=504', diagnostic)
 
     def test_all_generated_prose_normalizes_crlf(self):
         self.provider.value = copy.deepcopy(PROPOSAL)
