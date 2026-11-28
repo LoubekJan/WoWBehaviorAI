@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import json
+import logging
 import os
+import re
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -15,6 +17,7 @@ from .model_provider import ModelProviderConfig, ModelProviderError, ModelProvid
 from .npc_agent import Profile, StrictModel, _plain_text, get_npc_config, strict_json
 
 router = APIRouter()
+logger = logging.getLogger('ai-server.character_studio')
 authoring_slot = asyncio.Semaphore(1)
 MAX_REQUEST_BYTES = 32768
 MAX_CARD_REQUEST_BYTES = 128 * 1024
@@ -265,6 +268,32 @@ class CardProposalResponse(CardProposal):
     model: str
 
 
+def _log_card_failure(phase: str, error: Exception):
+    """Log protocol diagnostics, never exception prose, prompts or field values.
+
+    Even an extra JSON key can contain model/user prose. Only known schema
+    path segments may appear in diagnostics; unknown keys are redacted.
+    """
+    fields = {'profile', 'name', 'backstory', 'personality', 'authoring', 'role', 'faction',
+              'age', 'home', 'traits', 'values', 'goals', 'fears', 'relationships', 'notes',
+              'appearance_token', 'equipment_tokens', 'suggestions', 'model'}
+    issues = []
+    if isinstance(error, ValidationError):
+        for issue in error.errors(include_input=False, include_context=False, include_url=False)[:8]:
+            location = [segment if isinstance(segment, str) and segment in fields
+                        else segment if type(segment) is int and 0 <= segment <= 512
+                        else '<field>' for segment in issue.get('loc', ())[:4]]
+            kind = issue.get('type', '')
+            if not isinstance(kind, str) or not re.fullmatch(r'[a-z0-9_]{1,64}', kind):
+                kind = 'validation_error'
+            issues.append({'loc': location, 'type': kind})
+    status = getattr(error, 'status_code', None)
+    if type(status) is not int or not 100 <= status <= 599:
+        status = None
+    logger.warning('character_card_failed phase=%s exception=%s status=%s validation=%s',
+                   phase, type(error).__name__, status, json.dumps(issues, separators=(',', ':')))
+
+
 def validate_card_choices(proposal: CardProposal, request: CardGenerationRequest):
     if proposal.appearance_token not in {row.token for row in request.looks}:
         raise ValueError('appearance token was not offered')
@@ -391,22 +420,33 @@ async def generate_full_character(raw_request: Request,
     if len(context.encode('utf-8')) > MAX_CARD_REQUEST_BYTES:
         raise HTTPException(413, 'character card context too large')
     async with authoring_slot:
+        phase = 'provider'
         try:
             content = await asyncio.wait_for(provider.complete(CARD_PROMPT, context, request.model),
                                              timeout=config.timeout_ms / 1000)
+            phase = 'output-size'
             if not isinstance(content, str) or len(content.encode('utf-8')) > MAX_CARD_RESPONSE_BYTES:
                 raise ValueError('character card response too large')
-            proposal = CardProposal.model_validate(strict_json(content))
+            phase = 'json'
+            raw = strict_json(content)
+            phase = 'schema'
+            proposal = CardProposal.model_validate(raw)
+            phase = 'choices'
             validate_card_choices(proposal, request)
+            phase = 'schema'
             result = CardProposalResponse(**proposal.model_dump(), model=request.model)
+            phase = 'output-size'
             if len(result.model_dump_json().encode('utf-8')) > MAX_CARD_RESPONSE_BYTES:
                 raise ValueError('character card response too large')
             return result
-        except ModelSelectionError:
+        except ModelSelectionError as error:
+            _log_card_failure(phase, error)
             raise HTTPException(422, 'selected model is not currently advertised') from None
-        except (asyncio.TimeoutError, ModelProviderTimeout):
+        except (asyncio.TimeoutError, ModelProviderTimeout) as error:
+            _log_card_failure(phase, error)
             raise HTTPException(504, 'complete character authoring timeout') from None
-        except (ModelProviderError, ValueError, UnicodeError, ValidationError, RecursionError):
+        except (ModelProviderError, ValueError, UnicodeError, ValidationError, RecursionError) as error:
+            _log_card_failure(phase, error)
             raise HTTPException(502, 'invalid complete character authoring response') from None
 
 
