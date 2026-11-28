@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import Field, ValidationError, field_validator, model_validator
@@ -278,17 +278,47 @@ def card_response_schema(request: CardGenerationRequest) -> dict:
     properties = schema['properties']
     properties['appearance_token']['enum'] = ([look.token for look in request.looks]
         if request.generate_appearance else [request.current_look])
-    gear = properties['equipment_tokens']
-    tokens = ([item.token for item in request.equipment]
-              if request.generate_appearance else request.current_equipment)
-    if tokens:
-        gear['items']['enum'] = list(tokens)
-    else:
-        # An empty enum is not a valid JSON Schema. An empty array is.
-        gear['minItems'] = gear['maxItems'] = 0
-    if not request.generate_appearance:
-        gear['minItems'] = gear['maxItems'] = len(request.current_equipment)
+    # A free token array allows multiple items for one slot even with enums.
+    # The model gets one nullable, slot-specific choice for every body slot.
+    # Public/internal API responses still use the existing token array.
+    properties.pop('equipment_tokens')
+    schema['required'].remove('equipment_tokens')
+    schema['required'].append('equipment_by_slot')
+    choices = {}
+    for slot in get_args(Slot):
+        if request.generate_appearance:
+            tokens = [item.token for item in request.equipment if item.slot == slot]
+            choices[slot] = ({'type': ['string', 'null'], 'enum': [None, *tokens]}
+                             if tokens else {'type': 'null', 'enum': [None]})
+        else:
+            tokens = [item.token for item in request.equipment
+                      if item.slot == slot and item.token in request.current_equipment]
+            choices[slot] = ({'type': 'string', 'enum': tokens}
+                             if tokens else {'type': 'null', 'enum': [None]})
+    properties['equipment_by_slot'] = {'type': 'object', 'properties': choices,
+        'required': list(get_args(Slot)), 'additionalProperties': False}
     return schema
+
+
+def parse_card_output(raw: dict, request: CardGenerationRequest) -> CardProposal:
+    """Resolve the strict model-only slot object without repairing any values."""
+    expected = {'profile', 'authoring', 'appearance_token', 'equipment_by_slot', 'suggestions'}
+    if not isinstance(raw, dict) or set(raw) != expected:
+        raise ValueError('invalid model card shape')
+    slots = raw['equipment_by_slot']
+    if not isinstance(slots, dict) or set(slots) != set(get_args(Slot)):
+        raise ValueError('invalid equipment slot shape')
+    offered = {item.token: item.slot for item in request.equipment}
+    tokens = []
+    for slot in get_args(Slot):
+        token = slots[slot]
+        if token is None:
+            continue
+        if not isinstance(token, str) or offered.get(token) != slot:
+            raise ValueError('equipment token does not belong to offered slot')
+        tokens.append(token)
+    return CardProposal.model_validate({**{key: raw[key] for key in expected - {'equipment_by_slot'}},
+                                        'equipment_tokens': tokens})
 
 
 def _log_card_failure(phase: str, error: Exception):
@@ -343,7 +373,10 @@ Return exactly one JSON object with exactly these fields:
  "authoring":{"role":"...","faction":"...","age":"...","home":"...",
  "traits":"...","values":"...","goals":"...","fears":"...",
  "relationships":"...","notes":"..."},
- "appearance_token":"offered token", "equipment_tokens":["offered token"],
+ "appearance_token":"offered token",
+ "equipment_by_slot":{"head":null,"shoulder":null,"shirt":null,"chest":null,
+ "waist":null,"legs":null,"feet":null,"wrist":null,"hands":null,"back":null,
+ "tabard":null,"main_hand":null,"off_hand":null,"ranged":null},
  "suggestions":["optional author question"]}
 
 All nested profile and authoring keys are required. Fill a coherent complete
@@ -362,12 +395,14 @@ and uncertainty; it must not prescribe a fixed activity priority or force
 constant speech. Keep authored history separate from current hunger, fatigue,
 inventory, skills and action capabilities. Do not promise quests or rewards.
 
-Choose appearance_token only from looks. Equipment tokens come only from the
-equipment list, at most one per offered slot and no repeats; an empty list
-means no equipment. Never invent an item ID or return a raw appearance object.
+Choose appearance_token only from looks. Every equipment_by_slot key is required.
+Replace null with one offered equipment token belonging to THAT slot, or keep
+null to leave the slot empty. Never invent a token/item ID or return an array
+of equipment tokens, additional slots, or a raw appearance object.
 The offered look's gender is 0 male, 1 female; use matching Czech grammar.
-When generate_appearance is false, return exactly current_look and the same
-current_equipment tokens, while preparing the whole textual card. When true,
+When generate_appearance is false, return exactly current_look, put each
+current_equipment token into its corresponding slot and leave all other slots
+null, while preparing the whole textual card. When true,
 choose a fitting offered appearance/outfit, respecting explicit author wishes.
 
 Limits: name at most32 characters/80 UTF-8 bytes and never blank; role at
@@ -454,7 +489,7 @@ async def generate_full_character(raw_request: Request,
             phase = 'json'
             raw = strict_json(content)
             phase = 'schema'
-            proposal = CardProposal.model_validate(raw)
+            proposal = parse_card_output(raw, request)
             phase = 'choices'
             validate_card_choices(proposal, request)
             phase = 'schema'
