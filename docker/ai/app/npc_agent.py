@@ -22,6 +22,7 @@ from .model_provider import (
     ModelProviderTimeout,
     OpenAICompatibleTaskProvider,
 )
+from .npc_model_warmup import NpcModelWarmup, get_npc_warmup
 
 router = APIRouter()
 slots = asyncio.Semaphore(2)
@@ -501,6 +502,7 @@ async def npc_agent(
     raw_request: Request,
     config: ModelProviderConfig = Depends(get_npc_config),
     provider: OpenAICompatibleTaskProvider = Depends(get_npc_provider),
+    warmup: NpcModelWarmup | None = Depends(get_npc_warmup),
 ) -> NpcAgentResponse:
     body = bytearray()
     async for chunk in raw_request.stream():
@@ -513,6 +515,8 @@ async def npc_agent(
         raise HTTPException(422, "invalid NPC agent request") from exc
     if not config.enabled or not config.configured:
         raise HTTPException(503, "NPC model disabled or not configured")
+    if warmup is not None and not warmup.admit(config):
+        raise HTTPException(503, 'NPC model is warming; retry shortly', headers={'Retry-After': '5'})
     if slots.locked():
         raise HTTPException(429, "NPC model capacity exhausted")
     async with slots:
@@ -531,6 +535,8 @@ async def npc_agent(
                 raise ValueError("unoffered emote")
             decision = _apply_speech_grant(decision, request.context)
         except (asyncio.TimeoutError, ModelProviderTimeout) as exc:
+            if warmup is not None:
+                warmup.mark_cold()
             raise HTTPException(504, "NPC model timeout") from exc
         except (ModelProviderError, ValueError, UnicodeError, ValidationError, RecursionError) as exc:
             raise HTTPException(502, "invalid NPC model response") from exc

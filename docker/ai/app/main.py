@@ -33,6 +33,7 @@ logs whatever decision.type comes back - see its 2.9B comment for why this
 stub proposing FLEE never actually moves anything by itself.
 """
 import json
+from contextlib import asynccontextmanager
 from typing import List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -56,10 +57,27 @@ from .model_provider import (
 )
 
 from .recovery import router as recovery_router, get_recovery_config
-from .npc_agent import router as npc_agent_router, get_npc_config
+from .npc_agent import router as npc_agent_router, get_npc_config, get_npc_provider
+from .npc_model_warmup import NpcModelWarmup
 from .character_studio import router as character_studio_router, get_authoring_config
 
-app = FastAPI(title="ai-server", version="0.1.0")
+@asynccontextmanager
+async def lifespan(application):
+    # Test dependency overrides must never accidentally reach a live provider.
+    warmup = None
+    if not any(dependency in application.dependency_overrides for dependency in (get_npc_config, get_npc_provider)):
+        warmup = NpcModelWarmup(get_npc_config())
+        warmup.start()
+    application.state.npc_model_warmup = warmup
+    try:
+        yield
+    finally:
+        if warmup is not None:
+            await warmup.close()
+        application.state.npc_model_warmup = None
+
+
+app = FastAPI(title="ai-server", version="0.1.0", lifespan=lifespan)
 app.include_router(recovery_router)
 app.include_router(npc_agent_router)
 app.include_router(character_studio_router)
@@ -79,11 +97,10 @@ def get_task_provider(
 
 @app.get("/health")
 def health(config: ModelProviderConfig = Depends(get_task_model_config)) -> dict:
-    # process healthy != model ready: these two flags only report this
-    # process's own static configuration, never a live check of the
-    # provider - see model_provider.py's module docstring for why a
-    # provider call never happens outside /dynamic-task itself.
+    # Model startup is asynchronous: deterministic world behavior and the
+    # authoring service remain available while NPC inference is warming.
     character_authoring = get_authoring_config(get_npc_config())
+    warmup = getattr(app.state, 'npc_model_warmup', None)
     return {
         "status": "ok",
         "task_model_enabled": config.enabled,
@@ -92,6 +109,9 @@ def health(config: ModelProviderConfig = Depends(get_task_model_config)) -> dict
         "recovery_model_configured": get_recovery_config().configured,
         "npc_model_enabled": get_npc_config().enabled,
         "npc_model_configured": get_npc_config().configured,
+        **(warmup.metadata() if warmup is not None else {
+            'npc_model_ready': False, 'npc_model_warmup_state': 'inactive',
+            'npc_model_warmup_attempts': 0, 'npc_model_warmup_retry_after_seconds': 0}),
         "character_studio_model_enabled": character_authoring.enabled,
         "character_studio_model_configured": character_authoring.configured,
     }
